@@ -18,6 +18,7 @@ import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
 import net.minecraft.network.protocol.game.ClientboundRotateHeadPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
+import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
 import net.minecraft.network.protocol.game.ClientboundHurtAnimationPacket;
 import net.minecraft.network.protocol.game.ClientboundEntityEventPacket;
 import net.minecraft.network.protocol.game.ClientboundTakeItemEntityPacket;
@@ -34,6 +35,8 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Avatar;
 import net.minecraft.world.entity.Pose;
 import net.minecraft.world.entity.projectile.throwableitemprojectile.ThrowableItemProjectile;
+import net.minecraft.world.entity.projectile.FireworkRocketEntity;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.phys.Vec3;
 import sun.misc.Unsafe;
 
@@ -94,6 +97,10 @@ public final class NmsPacketFactory {
         return new ClientboundMoveEntityPacket.PosRot(entityId, dx, dy, dz, yaw, pitch, onGround);
     }
 
+    public Packet<?> motion(int entityId, double vxPerTick, double vyPerTick, double vzPerTick) {
+        return new ClientboundSetEntityMotionPacket(entityId, new Vec3(vxPerTick, vyPerTick, vzPerTick));
+    }
+
     public Packet<?> head(int entityId, byte yaw) {
         ClientboundRotateHeadPacket packet = allocate(ClientboundRotateHeadPacket.class);
         putInt(packet, "entityId", entityId);
@@ -107,8 +114,13 @@ public final class NmsPacketFactory {
     }
 
     public Packet<?> gliding(int entityId, boolean gliding) {
+        return gliding(entityId, gliding, false);
+    }
+
+    public Packet<?> gliding(int entityId, boolean gliding, boolean invisible) {
+        byte flags = (byte) ((gliding ? 0x80 : 0) | (invisible ? 0x20 : 0));
         return new ClientboundSetEntityDataPacket(entityId, List.of(
-                SynchedEntityData.DataValue.create(SHARED_FLAGS, (byte) (gliding ? 0x80 : 0)),
+                SynchedEntityData.DataValue.create(SHARED_FLAGS, flags),
                 SynchedEntityData.DataValue.create(POSE, gliding ? Pose.FALL_FLYING : Pose.STANDING)));
     }
 
@@ -134,7 +146,11 @@ public final class NmsPacketFactory {
     }
 
     public Packet<?> sharedFlags(int entityId, boolean onFire, boolean crouching, boolean sprinting) {
-        byte flags = (byte) ((onFire ? 0x01 : 0) | (crouching ? 0x02 : 0) | (sprinting ? 0x08 : 0));
+        return sharedFlags(entityId, onFire, crouching, sprinting, false);
+    }
+
+    public Packet<?> sharedFlags(int entityId, boolean onFire, boolean crouching, boolean sprinting, boolean invisible) {
+        byte flags = (byte) ((onFire ? 0x01 : 0) | (crouching ? 0x02 : 0) | (sprinting ? 0x08 : 0) | (invisible ? 0x20 : 0));
         return new ClientboundSetEntityDataPacket(entityId, List.of(
                 SynchedEntityData.DataValue.create(SHARED_FLAGS, flags)));
     }
@@ -211,6 +227,18 @@ public final class NmsPacketFactory {
     public Packet<?> arrow(int id, double x, double y, double z, net.minecraft.world.phys.Vec3 velocity) {
         return new ClientboundAddEntityPacket(id, java.util.UUID.randomUUID(), x, y, z, 0.0f, 0.0f,
                 EntityTypes.ARROW, 0, velocity, 0.0);
+    }
+
+    public Packet<?>[] firework(int id, int attachEntityId, double x, double y, double z) {
+        ClientboundAddEntityPacket add = new ClientboundAddEntityPacket(id, java.util.UUID.randomUUID(), x, y, z,
+                0.0f, 0.0f, EntityTypes.FIREWORK_ROCKET, 0, Vec3.ZERO, 0.0);
+        ClientboundSetEntityDataPacket data = new ClientboundSetEntityDataPacket(id, List.of(
+                SynchedEntityData.DataValue.create(FireworkRocketEntity.DATA_ID_FIREWORKS_ITEM,
+                        new net.minecraft.world.item.ItemStack(Items.FIREWORK_ROCKET)),
+                SynchedEntityData.DataValue.create(FireworkRocketEntity.DATA_ATTACHED_TO_TARGET,
+                        java.util.OptionalInt.of(attachEntityId)),
+                SynchedEntityData.DataValue.create(FireworkRocketEntity.DATA_SHOT_AT_ANGLE, false)));
+        return new Packet<?>[] {add, data};
     }
 
     public Packet<?> bowShot(double x, double y, double z, long seed) {

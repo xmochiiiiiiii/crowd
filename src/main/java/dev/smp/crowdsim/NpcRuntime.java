@@ -187,17 +187,33 @@ public final class NpcRuntime {
     private int maceBreach = 4;
 
     private static final class Cart {
-        public int slot, actorId, cartEntity, worldIndex;        public double x, y, z;        public long start;    }
+        public int slot, actorId, worldIndex;
+        public double x, y, z;
+        public long start, railTick;
+        public boolean bowMode, arrowShot, railPlaced, cartSpawned;
+        public org.bukkit.entity.minecart.ExplosiveMinecart realCart;
+    }
 
-    private static final int CART_SET_TICKS = 6, CART_SHOT_TICKS = 12, CART_BLAST_TICKS = 16;
+    private final java.util.HashMap<Integer, Long> playerPopTicks = new java.util.HashMap<>();
+
+    public void notePlayerPop(int playerEntityId) {
+        playerPopTicks.put(playerEntityId, tick);
+    }
     private final TemporaryWaterRegistry temporaryWater;
     private final TemporaryWaterRegistry.Cell temporaryWaterCell = new TemporaryWaterRegistry.Cell();
     private final boolean[] waterMlgActive;
+    private final boolean[] waterMlgIsWebDrain;
     private final long[] waterMlgScoopTick;
     private final long[] waterMlgPlacedTick;
-    private final int[] waterMlgPlacementY;
+    private final int[] waterMlgPlaceX, waterMlgPlacementY, waterMlgPlaceZ;
     private final byte[] waterMlgSourceSlot;
     private final byte[] waterMlgEmptySlot;
+    private final byte[] pendingHitWebTicks;
+    private final int[] pendingHitWebPlayerId;
+    private final long[] lastHitWebTick;
+    private final byte[] pendingWebDrainTicks;
+    private final int[] pendingWebDrainX, pendingWebDrainY, pendingWebDrainZ;
+    private final long[] webDrainCooldown;
     private final NettyHitBridge hitBridge;
     private BukkitTask task;
     private long tick, lastTickNanos;
@@ -238,13 +254,25 @@ public final class NpcRuntime {
         temporaryWater = new TemporaryWaterRegistry(Math.max(4_096, Math.min(100_000, capacity * 4)));
         terrain.setTemporaryWaterRegistry(temporaryWater);
         waterMlgActive = new boolean[capacity];
+        waterMlgIsWebDrain = new boolean[capacity];
         waterMlgScoopTick = new long[capacity];
         waterMlgPlacedTick = new long[capacity];
+        waterMlgPlaceX = new int[capacity];
         waterMlgPlacementY = new int[capacity];
+        waterMlgPlaceZ = new int[capacity];
         waterMlgSourceSlot = new byte[capacity];
         waterMlgEmptySlot = new byte[capacity];
+        pendingHitWebTicks = new byte[capacity];
+        pendingHitWebPlayerId = new int[capacity];
+        lastHitWebTick = new long[capacity];
+        pendingWebDrainTicks = new byte[capacity];
+        pendingWebDrainX = new int[capacity];
+        pendingWebDrainY = new int[capacity];
+        pendingWebDrainZ = new int[capacity];
+        webDrainCooldown = new long[capacity];
         java.util.Arrays.fill(waterMlgScoopTick, -1L);
         java.util.Arrays.fill(waterMlgEmptySlot, (byte) -1);
+        java.util.Arrays.fill(pendingHitWebPlayerId, -1);
         arena = new CrowdArena(capacity);
         kernel = new HumanMovementKernel(capacity);
         viewerGrid = new ActorSpatialGrid(capacity);
@@ -392,7 +420,7 @@ public final class NpcRuntime {
         if ((events & NpcDamage.EVENT_POT) != 0) restoreHand(state, slot);
         if ((events & NpcDamage.EVENT_BOW_DRAW) != 0) showInHand(state, slot, shooter(slot));
         if ((events & NpcDamage.EVENT_SHOOT) != 0) shootArrow(state, slot);
-        if ((events & NpcDamage.EVENT_CART) != 0 && state.cartTimer[slot] > 0) layRail(state, slot);
+        if ((events & NpcDamage.EVENT_CART) != 0 && state.cartTimer[slot] > 0) startCartCombo(state, slot);
         if ((events & NpcDamage.EVENT_CREEPER) != 0) startCreeperMove(state, slot);
         if ((events & NpcDamage.EVENT_WEB) != 0) layWeb(state, slot);
         if ((events & NpcDamage.EVENT_DIG) != 0) digBlock(state, slot);
@@ -421,10 +449,12 @@ public final class NpcRuntime {
             org.bukkit.World world = terrain.worldAt(state.worldIndex[slot]);
             if (world != null) {
                 org.bukkit.Location at = new org.bukkit.Location(world, state.x[slot], state.y[slot], state.z[slot]);
-                boolean launch = (events & NpcDamage.EVENT_WIND) != 0;
-                world.playSound(at, launch ? org.bukkit.Sound.ENTITY_WIND_CHARGE_WIND_BURST
-                        : org.bukkit.Sound.ITEM_MACE_SMASH_GROUND_HEAVY, 1.0f, 1.0f);
-                if (launch) world.spawnParticle(org.bukkit.Particle.GUST_EMITTER_SMALL, at, 1);
+                if ((events & NpcDamage.EVENT_SMASH) != 0)
+                    world.playSound(at, org.bukkit.Sound.ITEM_MACE_SMASH_GROUND_HEAVY, 1.0f, 1.0f);
+                if ((events & NpcDamage.EVENT_WIND) != 0) {
+                    world.playSound(at, org.bukkit.Sound.ENTITY_WIND_CHARGE_WIND_BURST, 1.0f, 1.0f);
+                    world.spawnParticle(org.bukkit.Particle.GUST_EMITTER_SMALL, at, 1);
+                }
             }
         }
         if ((events & NpcDamage.EVENT_CRYSTAL) != 0 && state.crystalTimer[slot] > 0) layObsidian(state, slot);
@@ -432,6 +462,12 @@ public final class NpcRuntime {
             org.bukkit.World world = terrain.worldAt(state.worldIndex[slot]);
             if (world != null) world.playSound(new org.bukkit.Location(world, state.x[slot], state.y[slot], state.z[slot]),
                     org.bukkit.Sound.ENTITY_FIREWORK_ROCKET_LAUNCH, 1.5f, 1.0f);
+            int fwId = 1_400_000_000 + (pearlIds++ & 0xffff);
+            Packet<?>[] fwPackets = packets.firework(fwId, id, state.x[slot], state.y[slot] + 0.8, state.z[slot]);
+            forViewersOf(state, slot, viewer -> {
+                for (Packet<?> p : fwPackets) send(viewer, p);
+            });
+            pearlsInFlight.add(new long[] {fwId, tick + 20});
         }
         for (int v = 0; v < MAX_VIEWERS; v++) {
             Player viewer = viewers[v];
@@ -866,29 +902,109 @@ public final class NpcRuntime {
                 - 6.0 * tier.in(SkillTier.Discipline.BOW, state.combatSkillGenome[slot]).level());
     }
 
-    private void layRail(CrowdState state, int slot) {
+    private void startCartCombo(CrowdState state, int slot) {
         org.bukkit.World world = terrain.worldAt(state.worldIndex[slot]);
         if (world == null) return;
+        if (state.combatTargetPlayerId[slot] >= 0) playerPopTicks.remove(state.combatTargetPlayerId[slot]);
         int x = (int) Math.floor(state.cartX[slot]), y = (int) Math.floor(state.cartY[slot]),
                 z = (int) Math.floor(state.cartZ[slot]);
-        if (!canPlaceBlockAt(state, slot, world, x, y, z, true)) return;
-        org.bukkit.block.Block block = world.getBlockAt(x, y, z);
-        if (!block.getType().isAir() || !block.getRelative(0, -1, 0).getType().isSolid()) return;
-        temporaryBlocks.schedule(state.worldIndex[slot], x, y, z, (short) block.getType().ordinal(),
-                (short) org.bukkit.Material.RAIL.ordinal(), (int) tick, CART_BLAST_TICKS + 20);
-        block.setType(org.bukkit.Material.RAIL, false);
-        terrain.markExternalBlockChange(block);
+        net.minecraft.world.item.ItemStack bow = bowItemFor(slot);
+        boolean bowMode = state.flameBow[slot] != 0 || (!bow.isEmpty() && shooter(slot) == org.bukkit.Material.BOW);
         Cart cart = new Cart();
         cart.slot = slot;
         cart.actorId = state.entityId[slot];
-        cart.cartEntity = 1_400_000_000 + (pearlIds++ & 0xffff);
         cart.worldIndex = state.worldIndex[slot];
         cart.x = x + 0.5;
         cart.y = y;
         cart.z = z + 0.5;
         cart.start = tick;
+        cart.bowMode = bowMode;
+        if (!bowMode) {
+            if (!placeCartRail(state, cart, world)) return;
+        } else {
+            showInHand(state, slot, !bow.isEmpty() ? bow
+                    : org.bukkit.craftbukkit.inventory.CraftItemStack.asNMSCopy(new org.bukkit.inventory.ItemStack(org.bukkit.Material.BOW)));
+        }
         burningCarts.add(cart);
-        showInHand(state, slot, org.bukkit.Material.RAIL);
+    }
+
+    private boolean placeCartRail(CrowdState state, Cart cart, org.bukkit.World world) {
+        int x = (int) Math.floor(cart.x), y = (int) Math.floor(cart.y), z = (int) Math.floor(cart.z);
+        if (!canPlaceBlockAt(state, cart.slot, world, x, y, z, true)) return false;
+        org.bukkit.block.Block block = world.getBlockAt(x, y, z);
+        if (!block.getType().isAir() || !block.getRelative(0, -1, 0).getType().isSolid()) return false;
+        if (!permanentBlocks) temporaryBlocks.schedule(state.worldIndex[cart.slot], x, y, z, (short) block.getType().ordinal(),
+                (short) org.bukkit.Material.RAIL.ordinal(), (int) tick, 200);
+        block.setType(org.bukkit.Material.RAIL, false);
+        terrain.markExternalBlockChange(block);
+        world.playSound(block.getLocation(), org.bukkit.Sound.BLOCK_METAL_PLACE, 0.8f, 1.0f);
+        forViewersOf(state, cart.slot, viewer -> send(viewer, packets.swing(state.entityId[cart.slot])));
+        showInHand(state, cart.slot, org.bukkit.Material.RAIL);
+        cart.railPlaced = true;
+        cart.railTick = tick;
+        return true;
+    }
+
+    private void shootCartArrow(CrowdState state, Cart cart, org.bukkit.World world) {
+        cart.arrowShot = true;
+        double dx = cart.x - state.x[cart.slot], dz = cart.z - state.z[cart.slot];
+        double flat = Math.hypot(dx, dz);
+        double off = flat > 1.0e-4 ? Math.min(0.45, flat * 0.25) : 0.0;
+        double sx = flat > 1.0e-4 ? state.x[cart.slot] + dx / flat * off : state.x[cart.slot];
+        double sy = state.y[cart.slot] + 1.55;
+        double sz = flat > 1.0e-4 ? state.z[cart.slot] + dz / flat * off : state.z[cart.slot];
+        if (!world.getBlockAt((int) Math.floor(sx), (int) Math.floor(sy), (int) Math.floor(sz)).isPassable()) {
+            sx = state.x[cart.slot];
+            sy = state.y[cart.slot] + 1.62;
+            sz = state.z[cart.slot];
+        }
+        if (!world.isChunkLoaded((int) Math.floor(sx) >> 4, (int) Math.floor(sz) >> 4)) return;
+        int flightTicks = hasClearRay(world, sx, sy + 0.5, sz, cart.x, cart.y + 2.8, cart.z) ? 14 : 10;
+        double dragSum = 0.0, gravDrop = 0.0, gVel = 0.0, d = 1.0;
+        for (int k = 0; k < flightTicks; k++) {
+            dragSum += d;
+            gravDrop += gVel;
+            d *= 0.99;
+            gVel = gVel * 0.99 - 0.05;
+        }
+        double vx = (cart.x - sx) / dragSum;
+        double vy = (cart.y + 0.42 - sy - gravDrop) / dragSum;
+        double vz = (cart.z - sz) / dragSum;
+        org.bukkit.util.Vector velocity = new org.bukkit.util.Vector(vx, vy, vz);
+        org.bukkit.entity.Arrow arrow = world.spawnArrow(new org.bukkit.Location(world, sx, sy, sz), velocity,
+                (float) Math.max(0.1, velocity.length()), 0.0f);
+        ((org.bukkit.craftbukkit.entity.CraftEntity) arrow).getHandle().setDeltaMovement(vx, vy, vz);
+        net.minecraft.world.item.ItemStack bowNms = bowItemFor(cart.slot);
+        boolean fire = state.flameBow[cart.slot] != 0;
+        if (bowNms != null && !bowNms.isEmpty()) {
+            org.bukkit.inventory.ItemStack bukkitBow = org.bukkit.craftbukkit.inventory.CraftItemStack.asBukkitCopy(bowNms);
+            arrow.setWeapon(bukkitBow);
+            if (bukkitBow.getEnchantmentLevel(org.bukkit.enchantments.Enchantment.FLAME) > 0) fire = true;
+        }
+        if (fire) arrow.setFireTicks(2000);
+        arrow.setDamage(1.0);
+        arrow.setCritical(false);
+        arrow.setPickupStatus(org.bukkit.entity.AbstractArrow.PickupStatus.DISALLOWED);
+        arrow.setPersistent(false);
+        arrow.addScoreboardTag(ARROW_TAG);
+        arrowsOut.add(new Object[] {arrow, tick + 80});
+        state.arrowsUsed[cart.slot]++;
+        final double shotX = sx, shotY = sy, shotZ = sz;
+        forViewersOf(state, cart.slot, viewer -> send(viewer, packets.bowShot(shotX, shotY, shotZ, tick * 31L + cart.slot)));
+    }
+
+    private void spawnCartMinecart(CrowdState state, Cart cart, org.bukkit.World world) {
+        int bx = (int) Math.floor(cart.x), by = (int) Math.floor(cart.y), bz = (int) Math.floor(cart.z);
+        double eyeX = state.x[cart.slot], eyeY = state.y[cart.slot] + 1.62, eyeZ = state.z[cart.slot];
+        if (!hasVanillaReachAndLos(eyeX, eyeY, eyeZ, world, bx, by, bz, VANILLA_PLACE_REACH)) return;
+        if (world.getBlockAt(bx, by, bz).getType() != org.bukkit.Material.RAIL) return;
+        showInHand(state, cart.slot, org.bukkit.Material.TNT_MINECART);
+        forViewersOf(state, cart.slot, viewer -> send(viewer, packets.swing(state.entityId[cart.slot])));
+        org.bukkit.Location at = new org.bukkit.Location(world, cart.x, cart.y + 0.0625, cart.z);
+        org.bukkit.entity.minecart.ExplosiveMinecart minecart = world.spawn(at, org.bukkit.entity.minecart.ExplosiveMinecart.class);
+        router.tagMinecart(minecart, spared(state, cart.slot), cartPower, cartBreaksBlocks);
+        cart.realCart = minecart;
+        cart.cartSpawned = true;
     }
 
     private void burnCarts() {
@@ -901,45 +1017,47 @@ public final class NpcRuntime {
             org.bukkit.World world = terrain.worldAt(cart.worldIndex);
 
             if (!alive || world == null) {
-                pearlsInFlight.add(new long[] {cart.cartEntity, tick});
                 pullRail(world, cart);
                 it.remove();
                 continue;
             }
-            if (age == CART_SET_TICKS) {
-                forViewersOf(state, cart.slot, viewer -> send(viewer, packets.tntCart(cart.cartEntity,
-                        cart.x, cart.y + 0.0625, cart.z)));
-                showInHand(state, cart.slot, org.bukkit.Material.TNT_MINECART);
-            } else if (age == CART_SHOT_TICKS) {
-                org.bukkit.Material lighter = shooter(cart.slot);
-                showInHand(state, cart.slot, lighter);
-                if (lighter == org.bukkit.Material.FLINT_AND_STEEL) {
-
-                    forViewersOf(state, cart.slot, viewer -> send(viewer, packets.swing(state.entityId[cart.slot])));
-                    if (world != null) {
-                        world.playSound(new org.bukkit.Location(world, cart.x, cart.y, cart.z),
-                                org.bukkit.Sound.ITEM_FLINTANDSTEEL_USE, 1.0f, 1.0f);
-                        world.spawnParticle(org.bukkit.Particle.FLAME, cart.x, cart.y + 0.5, cart.z, 12, 0.2, 0.1, 0.2, 0.01);
+            if (cart.bowMode) {
+                if (age == 4 && !cart.arrowShot) {
+                    shootCartArrow(state, cart, world);
+                } else if (age >= 8 && !cart.railPlaced) {
+                    if (!placeCartRail(state, cart, world) && age >= 12) {
+                        it.remove();
+                        restoreHand(state, cart.slot);
                     }
-                    continue;
+                } else if (cart.railPlaced && !cart.cartSpawned && tick >= cart.railTick + 3) {
+                    spawnCartMinecart(state, cart, world);
+                    if (!cart.cartSpawned && age >= 15) {
+                        pullRail(world, cart);
+                        it.remove();
+                        restoreHand(state, cart.slot);
+                    }
+                } else if (cart.cartSpawned) {
+                    if (cart.realCart == null || cart.realCart.isDead() || !cart.realCart.isValid()) {
+                        it.remove();
+                        restoreHand(state, cart.slot);
+                    } else if (age >= 42) {
+                        it.remove();
+                        restoreHand(state, cart.slot);
+                    }
                 }
-                double x = state.x[cart.slot], y = state.y[cart.slot] + 1.5, z = state.z[cart.slot];
-                int arrow = 1_400_000_000 + (pearlIds++ & 0xffff);
-                int ticks = CART_BLAST_TICKS - CART_SHOT_TICKS;
-                Vec3 velocity = new Vec3((cart.x - x) / ticks, (cart.y + 0.4 - y) / ticks, (cart.z - z) / ticks);
-                forViewersOf(state, cart.slot, viewer -> {
-                    send(viewer, packets.arrow(arrow, x, y, z, velocity));
-                    send(viewer, packets.bowShot(x, y, z, tick * 31L + arrow));
-                });
-                pearlsInFlight.add(new long[] {arrow, tick + ticks});
-            } else if (age >= CART_BLAST_TICKS) {
-                pearlsInFlight.add(new long[] {cart.cartEntity, tick});
-                pullRail(world, cart);
-                it.remove();
-                org.bukkit.Location at = new org.bukkit.Location(world, cart.x, cart.y + 0.5, cart.z);
-                world.createExplosion(at, cartPower, false, cartBreaksBlocks);
-                router.cartBlast(world, at.getX(), at.getY(), at.getZ(), cartPower, spared(state, cart.slot));
-                restoreHand(state, cart.slot);
+            } else {
+                if (age == 4 && cart.railPlaced && !cart.cartSpawned) {
+                    spawnCartMinecart(state, cart, world);
+                } else if (age == 10 && cart.cartSpawned && cart.realCart != null && cart.realCart.isValid()) {
+                    showInHand(state, cart.slot, org.bukkit.Material.FLINT_AND_STEEL);
+                    forViewersOf(state, cart.slot, viewer -> send(viewer, packets.swing(state.entityId[cart.slot])));
+                    world.playSound(cart.realCart.getLocation(), org.bukkit.Sound.ITEM_FLINTANDSTEEL_USE, 1.0f, 1.0f);
+                    world.spawnParticle(org.bukkit.Particle.FLAME, cart.x, cart.y + 0.5, cart.z, 12, 0.2, 0.1, 0.2, 0.01);
+                    cart.realCart.ignite();
+                } else if (cart.cartSpawned && (cart.realCart == null || cart.realCart.isDead() || !cart.realCart.isValid() || age >= 40)) {
+                    it.remove();
+                    restoreHand(state, cart.slot);
+                }
             }
         }
     }
@@ -1459,6 +1577,13 @@ public final class NpcRuntime {
         LoadoutRegistry.Kit kit = actorKits[slot];
         if (kit == null || actorLoadoutPackets[slot] == null) return;
         applyKitStats(state, slot, kit);
+        waterMlgActive[slot] = false;
+        waterMlgIsWebDrain[slot] = false;
+        waterMlgScoopTick[slot] = -1L;
+        waterMlgEmptySlot[slot] = -1;
+        pendingHitWebTicks[slot] = 0;
+        pendingHitWebPlayerId[slot] = -1;
+        pendingWebDrainTicks[slot] = 0;
         offhandSent[slot] = offhandLook(state, slot);
         resend(state, slot, false);
     }
@@ -1507,7 +1632,7 @@ public final class NpcRuntime {
         LoadoutRegistry.Kit kit = actorKits[slot];
         if (kit == null || (state.flags[slot] & CrowdState.DEAD) != 0) return;
 
-        if (kit.shield())
+        if (kit.shield() && !kit.hotbarShield())
             state.hasShield[slot] = (byte) (state.totemCharges[slot] + state.totemReserve[slot] > 0 ? 0 : 1);
         byte look = offhandLook(state, slot);
         if (look == offhandSent[slot]) return;
@@ -1526,7 +1651,8 @@ public final class NpcRuntime {
         boolean burning = state.fireTicks[slot] > 0;
         boolean crouching = (state.flags[slot] & CrowdState.CROUCHING) != 0;
         boolean sprinting = (state.flags[slot] & CrowdState.SPRINTING) != 0;
-        byte mask = (byte) ((burning ? 0x01 : 0) | (crouching ? 0x02 : 0) | (sprinting ? 0x08 : 0));
+        boolean invisible = state.invisible[slot] != 0;
+        byte mask = (byte) ((burning ? 0x01 : 0) | (crouching ? 0x02 : 0) | (sprinting ? 0x08 : 0) | (invisible ? 0x20 : 0));
         if (mask == sharedFlagsSent[slot]) return;
         sharedFlagsSent[slot] = mask;
         int id = state.entityId[slot];
@@ -1534,7 +1660,7 @@ public final class NpcRuntime {
             Player viewer = viewers[v];
             if (viewer != null && viewer.isOnline() && viewerStates[v] != null
                     && viewerStates[v].isVisible(slot, id))
-                send(viewer, packets.sharedFlags(id, burning, crouching, sprinting));
+                send(viewer, packets.sharedFlags(id, burning, crouching, sprinting, invisible));
         }
     }
 
@@ -1686,8 +1812,14 @@ public final class NpcRuntime {
         for (int slot = filledFrom; slot < spawner.activeCount(); slot++) {
             if ((state.flags[slot] & CrowdState.ACTIVE) == 0 || state.loadoutId[slot] >= 0) continue;
             waterMlgActive[slot] = false;
+            waterMlgIsWebDrain[slot] = false;
             waterMlgScoopTick[slot] = -1L;
             waterMlgEmptySlot[slot] = -1;
+            pendingHitWebTicks[slot] = 0;
+            pendingHitWebPlayerId[slot] = -1;
+            lastHitWebTick[slot] = 0L;
+            pendingWebDrainTicks[slot] = 0;
+            webDrainCooldown[slot] = 0L;
             killerNames[slot] = weaponNames[slot] = creditNames[slot] = null;
             creditSlot[slot] = -1;
             sharedFlagsSent[slot] = 0;
@@ -1697,6 +1829,9 @@ public final class NpcRuntime {
                     : randomKit ? loadouts.weightedKit(state.randomState[slot])
                     : pvp ? loadouts.byId(loadouts.teamKitId(state.team[slot])) : loadouts.byId(selectedKitId);
             identify(state, slot);
+            if (isNull(slot) && ("null_soldier".equals(kit.name()) || explicitKit == null && nullSoldiers)) {
+                kit = pickNullArchetype(state.randomState[slot]);
+            }
             actorKits[slot] = kit;
             actorLoadoutPackets[slot] = new ActorLoadoutPackets(state.entityId[slot], kit, packets, glint);
             applyKitStats(state, slot, kit);
@@ -1737,6 +1872,11 @@ public final class NpcRuntime {
             String kit = profiles.require(key).kit();
             if (kit == null || complete.contains("kits." + kit) || !bundled.contains("kits." + kit)) continue;
             complete.set("kits." + kit, bundled.getConfigurationSection("kits." + kit));
+        }
+        for (String nullKit : new String[] {"null_mace", "null_soldier", "null_shield"}) {
+            if (!complete.contains("kits." + nullKit) && bundled.contains("kits." + nullKit)) {
+                complete.set("kits." + nullKit, bundled.getConfigurationSection("kits." + nullKit));
+            }
         }
         registry.load(complete);
     }
@@ -2029,7 +2169,7 @@ public final class NpcRuntime {
 
     private void flying(CrowdState state, int slot) {
         if (state.scripted[slot] != 0) return;
-        boolean up = state.diveTimer[slot] > 0
+        boolean up = (state.flags[slot] & CrowdState.GLIDING) != 0
                 && (state.flags[slot] & (CrowdState.ACTIVE | CrowdState.DEAD)) == CrowdState.ACTIVE;
         if (!up && !gliding.get(slot)) return;
         wings(state, slot, up);
@@ -2041,15 +2181,17 @@ public final class NpcRuntime {
     }
 
     private void wings(CrowdState state, int slot, boolean out) {
-        if (gliding.get(slot) == out && (!out || tick % 10 != 0)) return;
+        if (gliding.get(slot) == out && (!out || tick % 5 != 0)) return;
         gliding.set(slot, out);
         var chest = out ? org.bukkit.craftbukkit.inventory.CraftItemStack.asNMSCopy(
                 new org.bukkit.inventory.ItemStack(org.bukkit.Material.ELYTRA))
                 : ActorLoadoutPackets.shown(actorKits[slot].armorItem(1), glint);
         int id = state.entityId[slot];
+        boolean invisible = state.invisible[slot] != 0;
+        if (!out) sharedFlagsSent[slot] = -1;
         forViewersOf(state, slot, viewer -> {
             send(viewer, packets.chest(id, chest));
-            send(viewer, packets.gliding(id, out));
+            send(viewer, packets.gliding(id, out, invisible));
         });
     }
 
@@ -2236,20 +2378,43 @@ public final class NpcRuntime {
         return nearest.size();
     }
 
+    private LoadoutRegistry.Kit pickNullArchetype(int randomSeed) {
+        int roll = Math.floorMod(randomSeed, 100);
+        String name = roll < 50 ? "null_mace" : roll < 85 ? "null_soldier" : "null_shield";
+        return loadouts.require(name);
+    }
+
     private void recast(CrowdState state, int slot, Profiles.Profile profile, LoadoutRegistry.Kit kit) {
         names.release(slot);
         pendingProfile = profile;
         try { identify(state, slot); }
         finally { pendingProfile = null; }
+        if ("null_soldier".equals(kit.name())) {
+            kit = pickNullArchetype(state.randomState[slot]);
+        }
         actorKits[slot] = kit;
         actorLoadoutPackets[slot] = new ActorLoadoutPackets(state.entityId[slot], kit, packets, glint);
         NpcDamage.reset(state, slot);
+        waterMlgActive[slot] = false;
+        waterMlgIsWebDrain[slot] = false;
+        waterMlgScoopTick[slot] = -1L;
+        waterMlgEmptySlot[slot] = -1;
+        pendingHitWebTicks[slot] = 0;
+        pendingHitWebPlayerId[slot] = -1;
+        pendingWebDrainTicks[slot] = 0;
         state.health[slot] = NpcDamage.MAX_HEALTH;
         state.hotbarSlot[slot] = 0;
         state.itemUseState[slot] = 0;
         state.team[slot] = CombatRules.TEAM_A;
         state.flags[slot] = state.flags[slot] & ~(CrowdState.NEUTRAL | CrowdState.WANDER) | CrowdState.PVP;
         applyKitStats(state, slot, kit);
+        waterMlgActive[slot] = false;
+        waterMlgIsWebDrain[slot] = false;
+        waterMlgScoopTick[slot] = -1L;
+        waterMlgEmptySlot[slot] = -1;
+        pendingHitWebTicks[slot] = 0;
+        pendingHitWebPlayerId[slot] = -1;
+        pendingWebDrainTicks[slot] = 0;
         offhandSent[slot] = offhandLook(state, slot);
         resend(state, slot, true);
     }
@@ -2517,7 +2682,7 @@ public final class NpcRuntime {
         }
     }
 
-    private static void applyKitStats(CrowdState state, int slot, LoadoutRegistry.Kit kit) {
+    private void applyKitStats(CrowdState state, int slot, LoadoutRegistry.Kit kit) {
         state.loadoutId[slot] = kit.id();
         state.armorPoints[slot] = kit.armorPoints();
         state.armorToughness[slot] = kit.armorToughness();
@@ -2531,9 +2696,9 @@ public final class NpcRuntime {
         state.fireProtectionLevel[slot] = kit.fireProtectionLevel();
         state.respirationLevel[slot] = kit.respirationLevel();
         state.freezeImmune[slot] = (byte) (kit.freezeImmune() ? 1 : 0);
-        state.hasShield[slot] = (byte) (kit.shield() ? 1 : 0);
+        state.hasShield[slot] = (byte) (kit.shield() ? 1 : kit.hotbarShield() ? 2 : 0);
         Supplies supplies = kit.supplies();
-        state.potsCarried[slot] = (byte) supplies.pots();
+        state.potsCarried[slot] = (byte) (isNull(slot) ? 0 : supplies.pots());
         state.pearlsCarried[slot] = (byte) supplies.pearls();
         state.websCarried[slot] = (byte) supplies.webs();
         state.cartsCarried[slot] = (byte) supplies.carts();
@@ -2543,6 +2708,7 @@ public final class NpcRuntime {
         state.windCarried[slot] = (byte) supplies.windCharges();
         state.rocketsCarried[slot] = (byte) supplies.rockets();
         state.huntsFliers[slot] = (byte) (hunterOfFliers && supplies.rockets() > 0 && hasMace(kit) ? 1 : 0);
+        state.flameBow[slot] = (byte) (supplies.flameBow() ? 1 : 0);
         state.buffsCarried[slot] = (byte) supplies.buffs();
         state.buffMask[slot] = (byte) supplies.buffMask();
         state.arrowsCarried[slot] = (byte) supplies.arrows();
@@ -2557,13 +2723,18 @@ public final class NpcRuntime {
             state.fireAspectByHotbar[base + hotbar] = (byte) kit.fireAspectLevel(hotbar);
             state.knockbackByHotbar[base + hotbar] = (byte) kit.knockbackLevel(hotbar);
             state.sweepingEdgeByHotbar[base + hotbar] = (byte) kit.sweepingEdgeLevel(hotbar);
+            state.densityByHotbar[base + hotbar] = (byte) Math.min(255, kit.densityLevel(hotbar));
+            state.windBurstByHotbar[base + hotbar] = (byte) Math.min(255, kit.windBurstLevel(hotbar));
             state.weaponKindByHotbar[base + hotbar] = kit.hotbarItemKind(hotbar);
         }
 
         int reserve = Math.max(0, supplies.totems() - (kit.offhandKind() == ItemKinds.TOTEM ? 1 : 0));
         CombatGenomeRules.equipTotems(state, slot, kit.offhandKind() == ItemKinds.TOTEM, reserve);
+        boolean wraithInvis = "wraith".equals(kit.name()) || (supplies.rockets() > 0 && hasMace(kit));
+        state.innateInvis[slot] = (byte) (wraithInvis ? 1 : 0);
+        state.invisible[slot] = (byte) (wraithInvis && state.totemCharges[slot] > 0 ? 1 : 0);
 
-        if (kit.shield() && reserve > 0) state.hasShield[slot] = 0;
+        if (kit.shield() && !kit.hotbarShield() && reserve > 0) state.hasShield[slot] = 0;
         int selected = state.hotbarSlot[slot] & 0xff;
         state.attackDamage[slot] = kit.attackDamage(selected);
         state.attackCooldownPeriod[slot] = (short) kit.attackCooldownTicks(selected);
@@ -2706,9 +2877,12 @@ public final class NpcRuntime {
         CrowdState next = arena.next();
         spawner.clear(state, next);
 
-        burningCarts.forEach(cart -> pearlsInFlight.add(new long[] {cart.cartEntity, 0}));
+        burningCarts.forEach(cart -> {
+            if (cart.realCart != null && cart.realCart.isValid()) cart.realCart.remove();
+        });
         crystals.forEach(crystal -> pearlsInFlight.add(new long[] {crystal.entity, 0}));
         burningCarts.clear();
+        playerPopTicks.clear();
         crystals.clear();
         summoner.cancel();
         cannon.clear();
@@ -2811,10 +2985,12 @@ public final class NpcRuntime {
         terrain.refreshDirtySections();
         int worldsCount = Math.min(worlds.length, terrain.worldCount());
         for (int i = 0; i < worldsCount; i++) worlds[i] = terrain.cacheAt(i);
+        playerPopTicks.values().removeIf(poppedAt -> tick - poppedAt > 80L);
         players.clear();
         for (Player player : Bukkit.getOnlinePlayers()) {
             int before = players.count;
-            players.add(((CraftPlayer) player).getHandle().getId(), terrain.worldIndexFor(player.getWorld()),
+            int id = ((CraftPlayer) player).getHandle().getId();
+            players.add(id, terrain.worldIndexFor(player.getWorld()),
                     player.getX(), player.getY(), player.getZ(), PlayerTargeting.isTargetable(player.getGameMode(),
                             player.isOnline(), player.isDead(), player.isInvulnerable(), player.getHealth()),
                     ((CraftPlayer) player).getHandle().isBlocking());
@@ -2824,7 +3000,26 @@ public final class NpcRuntime {
                 players.yaw[before] = player.getLocation().getYaw();
                 players.charge[before] = ((CraftPlayer) player).getHandle().getAttackStrengthScale(0.0f);
                 players.health[before] = (float) (player.getHealth() + player.getAbsorptionAmount());
-                players.elyMacer[before] = hunterOfFliers && isElyMacer(player);
+                boolean hasElyMace = isElyMacer(player);
+                players.elyMacer[before] = hunterOfFliers && hasElyMace;
+                players.elyMacerDiving[before] = hasElyMace && isDivingWithElytra(player);
+                var chest = player.getInventory().getChestplate();
+                players.gliding[before] = player.isGliding();
+                players.wearingElytra[before] = (chest != null && chest.getType() == org.bukkit.Material.ELYTRA)
+                        || player.isGliding();
+                Long poppedAt = playerPopTicks.get(id);
+                players.poppedRecently[before] = poppedAt != null && (tick - poppedAt) >= 2L && (tick - poppedAt) <= 64L;
+            }
+        }
+        kernel.clearCartThreats();
+        for (int wi = 0; wi < worldsCount; wi++) {
+            org.bukkit.World world = terrain.worldAt(wi);
+            if (world == null) continue;
+            for (org.bukkit.entity.minecart.ExplosiveMinecart cart
+                    : world.getEntitiesByClass(org.bukkit.entity.minecart.ExplosiveMinecart.class)) {
+                if (cart.isDead() || !cart.isValid()) continue;
+                org.bukkit.Location at = cart.getLocation();
+                kernel.addCartThreat(wi, cart.getEntityId(), at.getX(), at.getY(), at.getZ());
             }
         }
         router.tick();
@@ -2838,6 +3033,8 @@ public final class NpcRuntime {
             applyAttackIntents(next);
             if (tick % 20 == 0) scavengeGroundLoot(next, activeCount);
             if (tick % 20 == 0) placeCobwebTraps(next, activeCount);
+            tickPendingHitWeb(next, activeCount);
+            tickPendingWebDrain(next, activeCount);
             placeWaterMlg(next, activeCount);
             arena.swap();
             applyThorns(arena.current());
@@ -3013,12 +3210,18 @@ public final class NpcRuntime {
             if (fallen) send(viewer, packets.deathPose(id));
             boolean burning = a.fireTicks[slot] > 0;
             boolean sprinting = (a.flags[slot] & CrowdState.SPRINTING) != 0;
-            if (burning || crouching || sprinting) {
-                send(viewer, packets.sharedFlags(id, burning, crouching, sprinting));
-            }
+            boolean invisible = a.invisible[slot] != 0;
+            boolean isGliding = gliding.get(slot) || (a.flags[slot] & CrowdState.GLIDING) != 0;
             if (!fallen || !dropsKit(a, slot)) {
                 send(viewer, actorLoadoutPackets[slot].initialEquipment());
                 if (offhandLook(a, slot) != 0) send(viewer, offhandPacket(a, slot));
+            }
+            if (isGliding) {
+                send(viewer, packets.chest(id, org.bukkit.craftbukkit.inventory.CraftItemStack.asNMSCopy(
+                        new org.bukkit.inventory.ItemStack(org.bukkit.Material.ELYTRA))));
+                send(viewer, packets.gliding(id, true, invisible));
+            } else if (burning || crouching || sprinting || invisible) {
+                send(viewer, packets.sharedFlags(id, burning, crouching, sprinting, invisible));
             }
             sentX[viewerIndex][slot] = a.x[slot]; sentY[viewerIndex][slot] = a.y[slot]; sentZ[viewerIndex][slot] = a.z[slot];
             lastExactTick[viewerIndex][slot] = tick;
@@ -3071,12 +3274,18 @@ public final class NpcRuntime {
                 dz -= stepZ;
             } while (dx != 0 || dy != 0 || dz != 0);
             send(viewer, packets.head(a.entityId[slot], yawByte));
+            if ((a.flags[slot] & CrowdState.GLIDING) != 0 || a.diveTimer[slot] > 0
+                    || (a.rocketBoostTicks[slot] & 0xff) > 0) {
+                send(viewer, packets.motion(a.entityId[slot], a.vx[slot] / 20.0, a.vy[slot], a.vz[slot] / 20.0));
+            }
         }
         for (int i = 0; i < state.poseUpdateCount; i++) {
             int id = state.poseUpdateActorId(i), slot = VirtualEntityIds.slot(id, capacity);
             if (slot < 0 || slot >= capacity) continue;
             int flags = arena.current().flags[slot];
             if ((flags & CrowdState.DEAD) != 0) send(viewer, packets.deathPose(id));
+            else if ((flags & CrowdState.GLIDING) != 0)
+                send(viewer, packets.gliding(id, true, arena.current().invisible[slot] != 0));
             else send(viewer, packets.pose(id, (flags & CrowdState.CROUCHING) != 0));
         }
         for (int i = 0; i < state.equipmentUpdateCount; i++) {
@@ -3210,8 +3419,13 @@ public final class NpcRuntime {
 
     private void applyAttackIntents(CrowdState state) {
         for (int i = 0; i < spawner.activeCount(); i++) {
-            if ((state.flags[i] & CrowdState.ATTACK_INTENT) == 0) continue;
+            if ((state.flags[i] & CrowdState.ATTACK_INTENT) == 0) {
+                state.damageEvents[i] &= ~(NpcDamage.EVENT_SMASH | NpcDamage.EVENT_WIND);
+                continue;
+            }
             int playerId = state.combatTargetPlayerId[i];
+            if (playerId < 0) continue;
+            boolean smashedPlayer = false;
             for (Player player : Bukkit.getOnlinePlayers()) {
                 ServerPlayer target = ((CraftPlayer) player).getHandle();
                 if (target.getId() != playerId || terrain.worldIndexFor(player.getWorld()) != state.worldIndex[i]
@@ -3234,6 +3448,7 @@ public final class NpcRuntime {
                 if (target.level() instanceof ServerLevel level) {
                     int hotbar = state.hotbarSlot[i] & 0xff;
                     int weaponIndex = i * CrowdState.HOTBAR_SIZE + hotbar;
+                    boolean isMace = state.weaponKindByHotbar[weaponIndex] == ItemKinds.MACE;
                     boolean isCrit = CombatGenomeRules.isFallingStrike(state, i);
                     boolean isCharged = CombatGenomeRules.isChargedSwing(state, i);
                     boolean isSprinting = (state.flags[i] & CrowdState.SPRINTING) != 0;
@@ -3250,7 +3465,7 @@ public final class NpcRuntime {
                     boolean hurt;
                     try {
                         float applied = blow;
-                        if (maceBreach > 0 && state.weaponKindByHotbar[weaponIndex] == ItemKinds.MACE)
+                        if (maceBreach > 0 && isMace)
                             applied *= breachBoost(target, source, applied, maceBreach);
                         hurt = target.hurtServer(level, source, applied);
                     } finally {
@@ -3261,8 +3476,17 @@ public final class NpcRuntime {
                             target.stopUsingItem();
                             target.getCooldowns().addCooldown(net.minecraft.core.registries.BuiltInRegistries.ITEM
                                     .getKey(net.minecraft.world.item.Items.SHIELD), 100);
+                            player.getWorld().playSound(player.getLocation(), org.bukkit.Sound.ITEM_SHIELD_BREAK, 0.9f, 1.0f);
+                            if (state.stunSlamPending[i] != 0) target.invulnerableTime = 0;
                         }
                         continue;
+                    }
+                    if (blocking && state.weaponKindByHotbar[weaponIndex] == ItemKinds.AXE) {
+                        target.stopUsingItem();
+                        target.getCooldowns().addCooldown(net.minecraft.core.registries.BuiltInRegistries.ITEM
+                                .getKey(net.minecraft.world.item.Items.SHIELD), 100);
+                        player.getWorld().playSound(player.getLocation(), org.bukkit.Sound.ITEM_SHIELD_BREAK, 0.9f, 1.0f);
+                        if (state.stunSlamPending[i] != 0) target.invulnerableTime = 0;
                     }
                     thorns(target, i);
 
@@ -3270,6 +3494,23 @@ public final class NpcRuntime {
                     if (fireAspect > 0) target.igniteForSeconds(fireAspect * 4.0f);
 
                     org.bukkit.World bukkitWorld = player.getWorld();
+                    if ((state.damageEvents[i] & NpcDamage.EVENT_SMASH) != 0 && isMace) {
+                        smashedPlayer = true;
+                        state.fallDistance[i] = 0.0f;
+                        int wb = state.windBurstByHotbar[weaponIndex] & 0xff;
+                        if (wb > 0) {
+                            state.damageEvents[i] |= NpcDamage.EVENT_WIND;
+                            state.windLaunch[i] = state.y[i] + 1.0;
+                            double pushY = wb == 1 ? 0.85 : wb == 2 ? 1.05 : 1.25;
+                            KnockbackRules.push(state, i, 0.0, pushY, 0.0);
+                            double windMult = wb == 1 ? 1.2 : wb == 2 ? 1.75 : 2.2;
+                            double targetBoost = Math.min(1.4, 0.45 * windMult);
+                            target.push(0.0, targetBoost, 0.0);
+                            target.hurtMarked = true;
+                        } else {
+                            KnockbackRules.push(state, i, 0.0, 0.3, 0.0);
+                        }
+                    }
                     double yawRad = Math.toRadians(state.yaw[i]);
                     if (isCrit) {
                         bukkitWorld.playSound(player.getLocation(), org.bukkit.Sound.ENTITY_PLAYER_ATTACK_CRIT, 0.45f, 1.0f);
@@ -3304,7 +3545,32 @@ public final class NpcRuntime {
                         target.knockback(extra, Math.sin(yawRad), -Math.cos(yawRad), source, 0.0f);
                         state.flags[i] &= ~CrowdState.SPRINTING;
                     }
+
+                    if (websPerLife > 0 && pendingHitWebTicks[i] == 0
+                            && state.websUsed[i] < state.websCarried[i]
+                            && tick - lastHitWebTick[i] >= 12L
+                            && !waterMlgActive[i] && pendingWebDrainTicks[i] == 0) {
+                        int cobwebSlot = findHotbarKind(state, i, ItemKinds.COBWEB);
+                        if (cobwebSlot >= 0) {
+                            org.bukkit.block.Block feet = player.getLocation().getBlock();
+                            if (feet.getType() != org.bukkit.Material.COBWEB) {
+                                long webMix = (state.entityId[i] * 0x9E3779B97F4A7C15L)
+                                        ^ (tick * 0xBF58476D1CE4E5B9L)
+                                        ^ ((state.swings[i] & 0xffL) * 31L);
+                                if (Math.floorMod(webMix, 10) < 3) {
+                                    pendingHitWebTicks[i] = 2;
+                                    pendingHitWebPlayerId[i] = target.getId();
+                                    aimNpcAt(state, i, feet.getX() + 0.5, feet.getY() + 0.5, feet.getZ() + 0.5);
+                                    state.hotbarSlot[i] = (byte) cobwebSlot;
+                                    state.dirtyEquipmentMask[i] |= 1;
+                                }
+                            }
+                        }
+                    }
                 }
+            }
+            if (!smashedPlayer) {
+                state.damageEvents[i] &= ~(NpcDamage.EVENT_SMASH | NpcDamage.EVENT_WIND);
             }
         }
     }
@@ -3350,6 +3616,12 @@ public final class NpcRuntime {
         for (int hotbar = 0; hotbar < CrowdState.HOTBAR_SIZE; hotbar++)
             if (kit.hotbarItemKind(hotbar) == ItemKinds.MACE) return true;
         return false;
+    }
+
+    private static boolean isDivingWithElytra(Player player) {
+        if (player.isOnGround()) return false;
+        ServerPlayer handle = ((CraftPlayer) player).getHandle();
+        return player.isGliding() || player.getFallDistance() > 1.5f || handle.getDeltaMovement().y < -0.15;
     }
 
     private static boolean isElyMacer(Player player) {
@@ -3456,8 +3728,236 @@ public final class NpcRuntime {
         }
     }
 
+    private static int findHotbarKind(CrowdState state, int slot, byte kind) {
+        int base = slot * CrowdState.HOTBAR_SIZE;
+        for (int hotbar = 0; hotbar < CrowdState.HOTBAR_SIZE; hotbar++) {
+            if (state.weaponKindByHotbar[base + hotbar] == kind) return hotbar;
+        }
+        return -1;
+    }
+
+    private static void aimNpcAt(CrowdState state, int slot, double tx, double ty, double tz) {
+        double dx = tx - state.x[slot];
+        double dy = ty - (state.y[slot] + 1.62);
+        double dz = tz - state.z[slot];
+        double flat = Math.hypot(dx, dz);
+        if (flat > 1.0e-4) {
+            float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+            state.yaw[slot] = state.desiredYaw[slot] = yaw;
+        }
+        float pitch = (float) Math.max(-89.0, Math.min(89.0, -Math.toDegrees(Math.atan2(dy, Math.max(1.0e-4, flat)))));
+        state.pitch[slot] = state.desiredPitch[slot] = pitch;
+    }
+
+    private static boolean isWebReplaceable(org.bukkit.block.Block block) {
+        org.bukkit.Material type = block.getType();
+        if (type.isAir()) return true;
+        return type != org.bukkit.Material.COBWEB && !block.isLiquid() && block.isPassable();
+    }
+
+    private static boolean isWaterReplaceable(org.bukkit.block.Block block) {
+        org.bukkit.Material type = block.getType();
+        if (type.isAir() || type == org.bukkit.Material.COBWEB) return true;
+        return !block.isLiquid() && block.isPassable();
+    }
+
+    private void tickPendingHitWeb(CrowdState state, int activeCount) {
+        for (int actor = 0; actor < activeCount; actor++) {
+            int timer = pendingHitWebTicks[actor];
+            if (timer <= 0) continue;
+            if ((state.flags[actor] & (CrowdState.ACTIVE | CrowdState.PVP | CrowdState.DEAD))
+                    != (CrowdState.ACTIVE | CrowdState.PVP) || websPerLife <= 0
+                    || state.websUsed[actor] >= state.websCarried[actor]) {
+                pendingHitWebTicks[actor] = 0;
+                pendingHitWebPlayerId[actor] = -1;
+                continue;
+            }
+            int cobwebSlot = findHotbarKind(state, actor, ItemKinds.COBWEB);
+            int targetId = pendingHitWebPlayerId[actor];
+            if (cobwebSlot < 0 || targetId < 0) {
+                pendingHitWebTicks[actor] = 0;
+                pendingHitWebPlayerId[actor] = -1;
+                continue;
+            }
+            Player target = null;
+            for (Player player : Bukkit.getOnlinePlayers()) {
+                if (((CraftPlayer) player).getHandle().getId() == targetId
+                        && terrain.worldIndexFor(player.getWorld()) == state.worldIndex[actor]) {
+                    target = player;
+                    break;
+                }
+            }
+            if (target == null || !target.isOnline() || target.isDead()) {
+                pendingHitWebTicks[actor] = 0;
+                pendingHitWebPlayerId[actor] = -1;
+                continue;
+            }
+            org.bukkit.block.Block feet = target.getLocation().getBlock();
+            aimNpcAt(state, actor, feet.getX() + 0.5, feet.getY() + 0.5, feet.getZ() + 0.5);
+            if ((state.hotbarSlot[actor] & 0xff) != cobwebSlot) {
+                state.hotbarSlot[actor] = (byte) cobwebSlot;
+                state.dirtyEquipmentMask[actor] |= 1;
+            }
+            if (timer > 1) {
+                pendingHitWebTicks[actor] = (byte) (timer - 1);
+                continue;
+            }
+            pendingHitWebTicks[actor] = 0;
+            pendingHitWebPlayerId[actor] = -1;
+            org.bukkit.World world = target.getWorld();
+            int bx = feet.getX(), by = feet.getY(), bz = feet.getZ();
+            if (!isWebReplaceable(feet)) continue;
+            if (!canPlaceBlockAt(state, actor, world, bx, by, bz, true)) continue;
+            org.bukkit.Material original = feet.getType();
+            if (!permanentBlocks) temporaryBlocks.schedule(state.worldIndex[actor], bx, by, bz,
+                    (short) original.ordinal(), (short) org.bukkit.Material.COBWEB.ordinal(), (int) tick, 100);
+            feet.setType(org.bukkit.Material.COBWEB, false);
+            terrain.markExternalBlockChange(feet);
+            world.playSound(feet.getLocation(), org.bukkit.Sound.BLOCK_COBWEB_PLACE, 0.8f, 1.0f);
+            state.websUsed[actor]++;
+            lastHitWebTick[actor] = tick;
+            state.flags[actor] |= CrowdState.ANIMATE_INTENT;
+        }
+    }
+
+    private void tickPendingWebDrain(CrowdState state, int activeCount) {
+        for (int actor = 0; actor < activeCount; actor++) {
+            if ((state.flags[actor] & (CrowdState.ACTIVE | CrowdState.PVP | CrowdState.DEAD))
+                    != (CrowdState.ACTIVE | CrowdState.PVP) || waterMlgActive[actor]
+                    || tick < webDrainCooldown[actor]) {
+                pendingWebDrainTicks[actor] = 0;
+                continue;
+            }
+            if ((state.flags[actor] & CrowdState.IN_COBWEB) == 0) {
+                pendingWebDrainTicks[actor] = 0;
+                continue;
+            }
+            int bucketSlot = findHotbarKind(state, actor, ItemKinds.BUCKET);
+            if (bucketSlot < 0) {
+                pendingWebDrainTicks[actor] = 0;
+                continue;
+            }
+            org.bukkit.World world = terrain.worldAt(state.worldIndex[actor]);
+            if (world == null) {
+                pendingWebDrainTicks[actor] = 0;
+                continue;
+            }
+            int timer = pendingWebDrainTicks[actor];
+            if (timer == 0) {
+                int bx0 = (int) Math.floor(state.x[actor] - 0.3);
+                int bx1 = (int) Math.floor(state.x[actor] + 0.3);
+                int by0 = (int) Math.floor(state.y[actor]);
+                int by1 = (int) Math.floor(state.y[actor] + 1.8);
+                int bz0 = (int) Math.floor(state.z[actor] - 0.3);
+                int bz1 = (int) Math.floor(state.z[actor] + 0.3);
+                int webX = Integer.MIN_VALUE, topWebY = Integer.MIN_VALUE, botWebY = Integer.MAX_VALUE, webZ = 0;
+                for (int wx = bx0; wx <= bx1; wx++) {
+                    for (int wz = bz0; wz <= bz1; wz++) {
+                        if (!world.isChunkLoaded(wx >> 4, wz >> 4)) continue;
+                        for (int wy = by0; wy <= by1; wy++) {
+                            if (world.getBlockAt(wx, wy, wz).getType() == org.bukkit.Material.COBWEB) {
+                                if (wy > topWebY) {
+                                    topWebY = wy;
+                                    webX = wx;
+                                    webZ = wz;
+                                }
+                                if (wy < botWebY) botWebY = wy;
+                            }
+                        }
+                    }
+                }
+                if (webX == Integer.MIN_VALUE) continue;
+                int placeX = Integer.MIN_VALUE, placeY = 0, placeZ = 0;
+                double eyeX = state.x[actor], eyeY = state.y[actor] + 1.62, eyeZ = state.z[actor];
+                // UHC web drain: prefer placing water right above the cobweb stack when adjacent support exists
+                int aboveY = topWebY + 1;
+                if (aboveY < world.getMaxHeight()) {
+                    org.bukkit.block.Block above = world.getBlockAt(webX, aboveY, webZ);
+                    if (isWaterReplaceable(above) && hasAdjacentSupport(world, webX, aboveY, webZ)
+                            && hasVanillaReachAndLos(eyeX, eyeY, eyeZ, world, webX, aboveY, webZ, VANILLA_PLACE_REACH)) {
+                        placeX = webX; placeY = aboveY; placeZ = webZ;
+                    }
+                }
+                // Otherwise place directly on the cobweb or adjacent supported cell touching it
+                if (placeX == Integer.MIN_VALUE) {
+                    int[] yTry = botWebY < topWebY ? new int[] {topWebY, botWebY} : new int[] {botWebY};
+                    for (int wy : yTry) {
+                        org.bukkit.block.Block atWeb = world.getBlockAt(webX, wy, webZ);
+                        if (isWaterReplaceable(atWeb) && hasAdjacentSupport(world, webX, wy, webZ)
+                                && hasVanillaReachAndLos(eyeX, eyeY, eyeZ, world, webX, wy, webZ, VANILLA_PLACE_REACH)) {
+                            placeX = webX; placeY = wy; placeZ = webZ;
+                            break;
+                        }
+                    }
+                }
+                if (placeX == Integer.MIN_VALUE) {
+                    int[][] offsets = {{1, 1, 0}, {-1, 1, 0}, {0, 1, 1}, {0, 1, -1},
+                            {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}};
+                    for (int[] off : offsets) {
+                        int nx = webX + off[0], ny = topWebY + off[1], nz = webZ + off[2];
+                        if (ny < world.getMinHeight() || ny >= world.getMaxHeight()) continue;
+                        org.bukkit.block.Block cand = world.getBlockAt(nx, ny, nz);
+                        if (isWaterReplaceable(cand) && hasAdjacentSupport(world, nx, ny, nz)
+                                && hasVanillaReachAndLos(eyeX, eyeY, eyeZ, world, nx, ny, nz, VANILLA_PLACE_REACH)) {
+                            placeX = nx; placeY = ny; placeZ = nz;
+                            break;
+                        }
+                    }
+                }
+                if (placeX == Integer.MIN_VALUE) continue;
+                pendingWebDrainX[actor] = placeX;
+                pendingWebDrainY[actor] = placeY;
+                pendingWebDrainZ[actor] = placeZ;
+                pendingWebDrainTicks[actor] = 2;
+                aimNpcAt(state, actor, placeX + 0.5, placeY + 0.5, placeZ + 0.5);
+                if ((state.hotbarSlot[actor] & 0xff) != bucketSlot) {
+                    state.hotbarSlot[actor] = (byte) bucketSlot;
+                    state.dirtyEquipmentMask[actor] |= 1;
+                }
+                continue;
+            }
+            int px = pendingWebDrainX[actor], py = pendingWebDrainY[actor], pz = pendingWebDrainZ[actor];
+            aimNpcAt(state, actor, px + 0.5, py + 0.5, pz + 0.5);
+            if ((state.hotbarSlot[actor] & 0xff) != bucketSlot) {
+                state.hotbarSlot[actor] = (byte) bucketSlot;
+                state.dirtyEquipmentMask[actor] |= 1;
+            }
+            if (timer > 1) {
+                pendingWebDrainTicks[actor] = (byte) (timer - 1);
+                continue;
+            }
+            pendingWebDrainTicks[actor] = 0;
+            if (!world.isChunkLoaded(px >> 4, pz >> 4) || py < world.getMinHeight() || py >= world.getMaxHeight()) continue;
+            org.bukkit.block.Block target = world.getBlockAt(px, py, pz);
+            if (!isWaterReplaceable(target)) continue;
+            if (!canPlaceBlockAt(state, actor, world, px, py, pz, true)) continue;
+            if (!temporaryWater.trackSource(state.worldIndex[actor], actor, px, py, pz,
+                    (short) org.bukkit.Material.AIR.ordinal())) continue;
+            if (target.getType() == org.bukkit.Material.COBWEB) {
+                target.breakNaturally();
+            }
+            target.setType(org.bukkit.Material.WATER, UtilityPlacementRules.APPLY_FLUID_PHYSICS);
+            terrain.markExternalBlockChange(target);
+            world.playSound(target.getLocation(), org.bukkit.Sound.ITEM_BUCKET_EMPTY, 0.8f, 1.0f);
+            waterMlgActive[actor] = true;
+            waterMlgIsWebDrain[actor] = true;
+            waterMlgScoopTick[actor] = tick + 4L;
+            waterMlgPlacedTick[actor] = tick;
+            waterMlgPlaceX[actor] = px;
+            waterMlgPlacementY[actor] = py;
+            waterMlgPlaceZ[actor] = pz;
+            waterMlgSourceSlot[actor] = (byte) bucketSlot;
+            waterMlgEmptySlot[actor] = (byte) bucketSlot;
+            state.weaponKindByHotbar[actor * CrowdState.HOTBAR_SIZE + bucketSlot] = ItemKinds.EMPTY_BUCKET;
+            state.hotbarSlot[actor] = (byte) bucketSlot;
+            state.dirtyEquipmentMask[actor] |= 1;
+            state.flags[actor] |= CrowdState.ANIMATE_INTENT;
+        }
+    }
+
     private void webPlayer(CrowdState state, int actor) {
-        if (state.websUsed[actor] >= Math.min(websPerLife, state.websCarried[actor])
+        int webCap = websPerLife <= 0 ? 0 : Math.max(websPerLife, state.websCarried[actor]);
+        if (state.websUsed[actor] >= Math.min(webCap, state.websCarried[actor])
                 || (state.flags[actor] & (CrowdState.ACTIVE | CrowdState.PVP | CrowdState.DEAD))
                 != (CrowdState.ACTIVE | CrowdState.PVP)) return;
         int id = state.combatTargetPlayerId[actor];
@@ -3465,7 +3965,7 @@ public final class NpcRuntime {
             if (((CraftPlayer) player).getHandle().getId() != id
                     || terrain.worldIndexFor(player.getWorld()) != state.worldIndex[actor]) continue;
             double dx = player.getX() - state.x[actor], dz = player.getZ() - state.z[actor];
-            if (!UtilityPlacementRules.shouldWebPlayer(dx * dx + dz * dz, state.websUsed[actor], websPerLife, tick,
+            if (!UtilityPlacementRules.shouldWebPlayer(dx * dx + dz * dz, state.websUsed[actor], webCap, tick,
                     lastWebbed.getOrDefault(id, -1_000L))) return;
             org.bukkit.block.Block block = player.getLocation().getBlock();
             if (!block.getType().isAir()) return;
@@ -3514,9 +4014,12 @@ public final class NpcRuntime {
             block.setType(org.bukkit.Material.WATER, UtilityPlacementRules.APPLY_FLUID_PHYSICS);
             terrain.markExternalBlockChange(block);
             waterMlgActive[actor] = true;
+            waterMlgIsWebDrain[actor] = false;
             waterMlgScoopTick[actor] = -1L;
             waterMlgPlacedTick[actor] = tick;
+            waterMlgPlaceX[actor] = blockX;
             waterMlgPlacementY[actor] = blockY;
+            waterMlgPlaceZ[actor] = blockZ;
             waterMlgSourceSlot[actor] = (byte) bucketSlot;
             waterMlgEmptySlot[actor] = (byte) bucketSlot;
             state.weaponKindByHotbar[actor * CrowdState.HOTBAR_SIZE + bucketSlot] = ItemKinds.EMPTY_BUCKET;
@@ -3531,12 +4034,35 @@ public final class NpcRuntime {
             if (!waterMlgActive[actor]) continue;
             boolean actorUnavailable = (state.flags[actor] & CrowdState.ACTIVE) == 0
                     || (state.flags[actor] & CrowdState.DEAD) != 0;
-            boolean landed = (state.flags[actor] & CrowdState.GROUNDED) != 0
-                    || (state.vy[actor] <= 0.0f && state.y[actor] <= waterMlgPlacementY[actor] + 0.2);
-            if (waterMlgScoopTick[actor] < 0L && landed) waterMlgScoopTick[actor] = tick + 12L;
-            if (waterMlgScoopTick[actor] < 0L && (actorUnavailable || tick - waterMlgPlacedTick[actor] >= 60L))
-                waterMlgScoopTick[actor] = tick;
+            if (waterMlgIsWebDrain[actor]) {
+                if (tick == waterMlgPlacedTick[actor] + 2L) {
+                    org.bukkit.World world = terrain.worldAt(state.worldIndex[actor]);
+                    if (world != null) {
+                        int px = waterMlgPlaceX[actor], py = waterMlgPlacementY[actor], pz = waterMlgPlaceZ[actor];
+                        for (int dy = 0; dy >= -2; dy--) {
+                            int wy = py + dy;
+                            if (wy < world.getMinHeight() || wy >= world.getMaxHeight()) continue;
+                            org.bukkit.block.Block web = world.getBlockAt(px, wy, pz);
+                            if (web.getType() == org.bukkit.Material.COBWEB) {
+                                web.breakNaturally();
+                                terrain.markExternalBlockChange(web);
+                            }
+                        }
+                    }
+                }
+                if (actorUnavailable) waterMlgScoopTick[actor] = tick;
+            } else {
+                boolean landed = (state.flags[actor] & CrowdState.GROUNDED) != 0
+                        || (state.vy[actor] <= 0.0f && state.y[actor] <= waterMlgPlacementY[actor] + 0.2);
+                if (waterMlgScoopTick[actor] < 0L && landed) waterMlgScoopTick[actor] = tick + 12L;
+                if (waterMlgScoopTick[actor] < 0L && (actorUnavailable || tick - waterMlgPlacedTick[actor] >= 60L))
+                    waterMlgScoopTick[actor] = tick;
+            }
             if (waterMlgScoopTick[actor] < 0L || tick < waterMlgScoopTick[actor]) continue;
+            if (waterMlgIsWebDrain[actor] && !actorUnavailable) {
+                aimNpcAt(state, actor, waterMlgPlaceX[actor] + 0.5, waterMlgPlacementY[actor] + 0.5, waterMlgPlaceZ[actor] + 0.5);
+                state.flags[actor] |= CrowdState.ANIMATE_INTENT;
+            }
             while (temporaryWater.pollActorCell(actor, temporaryWaterCell)) {
                 org.bukkit.World world = terrain.worldAt(temporaryWaterCell.worldIndex);
                 if (world == null) continue;
@@ -3549,15 +4075,22 @@ public final class NpcRuntime {
                         block.setType(materials[temporaryWaterCell.originalType], false);
                     else block.setType(org.bukkit.Material.AIR, false);
                     terrain.markExternalBlockChange(block);
+                    if (waterMlgIsWebDrain[actor]) {
+                        world.playSound(block.getLocation(), org.bukkit.Sound.ITEM_BUCKET_FILL, 0.8f, 1.0f);
+                    }
                 }
             }
             int emptyBucketSlot = waterMlgEmptySlot[actor];
             if (emptyBucketSlot >= 0) {
                 state.weaponKindByHotbar[actor * CrowdState.HOTBAR_SIZE + emptyBucketSlot] = ItemKinds.BUCKET;
-                state.hotbarSlot[actor] = waterMlgSourceSlot[actor];
+                state.hotbarSlot[actor] = waterMlgIsWebDrain[actor]
+                        ? (byte) dev.smp.crowdsim.ai.FighterBrain.meleeSlot(state, actor)
+                        : waterMlgSourceSlot[actor];
                 state.dirtyEquipmentMask[actor] |= 1;
             }
+            if (waterMlgIsWebDrain[actor]) webDrainCooldown[actor] = tick + 25L;
             waterMlgActive[actor] = false;
+            waterMlgIsWebDrain[actor] = false;
             waterMlgScoopTick[actor] = -1L;
             waterMlgEmptySlot[actor] = -1;
         }

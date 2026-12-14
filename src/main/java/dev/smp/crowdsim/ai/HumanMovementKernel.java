@@ -37,8 +37,8 @@ public final class HumanMovementKernel {
     private static final double WIND_FROM = 3.5, WIND_TO = 9.0;
     private static final float WIND_LAUNCH = 0.95f, SMASH_FROM = 1.5f;
     private static final int WIND_RISE_TICKS = 5, WIND_LONGEST = 60, WIND_PAUSE_TICKS = 80;
-    private static final double ROCKET_FROM = 5.0, ROCKET_TO = 48.0, ROCKET_HEIGHT = 14.0;
-    private static final int ROCKET_CLIMB_TICKS = 30, ROCKET_LONGEST = 140, ROCKET_PAUSE_TICKS = 30;
+    private static final double ROCKET_FROM = 5.0, ROCKET_TO = 48.0, ROCKET_HEIGHT = 16.0;
+    private static final int ROCKET_CLIMB_TICKS = 22, ROCKET_LONGEST = 140, ROCKET_PAUSE_TICKS = 6;
     private static final int BUFF_THROW_TICKS = 6, BUFF_PAUSE_TICKS = 14;
     private static final double BUFF_WITHIN = 40.0;
     private static final double GUARD_LEASH = 18.0, GUARD_AT = 0.9;
@@ -51,7 +51,7 @@ public final class HumanMovementKernel {
     private static final double FLANKING_STEP = Math.toRadians(35.0);
     private static final double ITEM_USE_SPEED = 0.86;
     private static final double COVER_IF_BEYOND = 4.0;
-    private static final int AXE_LOCKOUT_TICKS = 16;
+    private static final int AXE_LOCKOUT_TICKS = 2;
     private static final double GUARD_BEYOND = 3.0;
     private static final double SNEAK_WITHIN = 6.0;
     private static final double SNEAK_SPEED = 1.3;
@@ -87,10 +87,13 @@ public final class HumanMovementKernel {
     private static final float PEARL_MIN_HEALTH = 8.0f;
 
     private static final int PEARL_STAGGER = 20;
-    private static final double CART_TO = 4.5;
+    private static final double CART_TO = 4.2;
 
     private static final double CART_CLEAR = 6.0;
-    public static final int CART_TICKS = 20;    private static final int CART_PAUSE_TICKS = 100;
+    public static final int CART_TICKS = 24;    private static final int CART_PAUSE_TICKS = 100;
+    private static final int CART_BOW_DRAW_AGE = 4;
+    private static final int CART_PLACE_DONE_AGE = 13;
+    private static final double SWAP_MACE_AT = 4.6;
 
     private static final int SKIP_BACK_COOLDOWN = 5;
     private static final double WALK_SPEED = 4.317;
@@ -233,6 +236,25 @@ public final class HumanMovementKernel {
 
     public void setCreepers(int creepers) { this.creepers = Math.max(0, Math.min(Byte.MAX_VALUE, creepers)); }    private static final int CREEPER_GAP_TICKS = 80, CREEPER_PAUSE_TICKS = 40;
     private final java.util.Map<Integer, Long> lastCreeper = new java.util.HashMap<>();
+    private static final int MAX_CART_THREATS = 256;
+    private final int[] cartThreatWorld = new int[MAX_CART_THREATS];
+    private final int[] cartThreatIds = new int[MAX_CART_THREATS];
+    private final double[] cartThreatX = new double[MAX_CART_THREATS];
+    private final double[] cartThreatY = new double[MAX_CART_THREATS];
+    private final double[] cartThreatZ = new double[MAX_CART_THREATS];
+    private int cartThreatCount;
+
+    public void clearCartThreats() { cartThreatCount = 0; }
+
+    public void addCartThreat(int worldIndex, int entityId, double x, double y, double z) {
+        if (cartThreatCount >= MAX_CART_THREATS) return;
+        int idx = cartThreatCount++;
+        cartThreatWorld[idx] = worldIndex;
+        cartThreatIds[idx] = entityId;
+        cartThreatX[idx] = x;
+        cartThreatY[idx] = y;
+        cartThreatZ[idx] = z;
+    }
 
     public void setCarts(int carts) { this.carts = Math.max(0, Math.min(Byte.MAX_VALUE, carts)); }
     public void setPearls(int pearls) { this.pearls = Math.max(0, Math.min(Byte.MAX_VALUE, pearls)); }
@@ -425,7 +447,7 @@ public final class HumanMovementKernel {
                              CollisionWorldCache[] collisionWorlds, PlayerSnapshot players, int playerCount) {        long personality = in.personalityGenome[actor];
         long skill = in.combatSkillGenome[actor];
         if ((in.flags[actor] & CrowdState.DEAD) != 0) {
-            out.flags[actor] &= ~CrowdState.ATTACK_INTENT;
+            out.flags[actor] &= ~(CrowdState.ATTACK_INTENT | CrowdState.GLIDING);
             out.combatTargetSlot[actor] = -1;
             out.combatTargetPlayerId[actor] = -1;
             out.deathTicks[actor] = Math.max(0, in.deathTicks[actor] - 1);
@@ -496,7 +518,7 @@ public final class HumanMovementKernel {
             attend(in, out, actor, dt, collisionFor(in, actor, collisionWorlds), players, playerCount, tick);
             return;
         }
-        out.flags[actor] &= ~CrowdState.ATTACK_INTENT;
+        out.flags[actor] &= ~(CrowdState.ATTACK_INTENT | CrowdState.GLIDING);
         out.attackCooldown[actor] = Math.max(0, in.attackCooldown[actor] - 1);
         out.mealCooldown[actor] = Math.max(0, in.mealCooldown[actor] - 1);
         out.combatTargetSlot[actor] = -1;
@@ -550,6 +572,21 @@ public final class HumanMovementKernel {
                 foundTargetX = !inSight ? out.seenX[actor] : focus >= 0 ? in.x[focus] : players.x[index];
                 foundTargetY = !inSight ? out.seenY[actor] : focus >= 0 ? in.y[focus] : players.y[index];
                 foundTargetZ = !inSight ? out.seenZ[actor] : focus >= 0 ? in.z[focus] : players.z[index];
+            }
+        }
+        CollisionWorldCache actorCollision = collisionFor(in, actor, collisionWorlds);
+        boolean targetOverVoid = (hasCombatTarget || hunting || noticing) && actorCollision != null
+                && Footing.dropsIntoVoid(actorCollision, floorBlock(foundTargetX), floorBlock(foundTargetY), floorBlock(foundTargetZ));
+        boolean cannotFly = in.rocketsCarried[actor] <= 0 || in.rocketsUsed[actor] >= in.rocketsCarried[actor]
+                || findItemKind(in, actor, ItemKinds.MACE) < 0;
+        if (targetOverVoid && cannotFly) {
+            hunting = false;
+            noticing = false;
+            if (apartFrom(in, actor, foundTargetX, foundTargetZ) > 3.2 || foundTargetY < in.y[actor] - 2.0) {
+                hasCombatTarget = false;
+                foundTargetSlot = foundTargetPlayerId = -1;
+                out.focusSlot[actor] = -1;
+                out.focusPlayerId[actor] = -1;
             }
         }
 
@@ -617,6 +654,10 @@ public final class HumanMovementKernel {
         if (potting || buffing) healing = false;
         double apart = aware ? Math.sqrt(distanceSquared(in.x[actor], in.z[actor], foundTargetX, foundTargetZ))
                 : Double.MAX_VALUE;
+        int maceAvailable = pvpActor ? findItemKind(in, actor, ItemKinds.MACE) : -1;
+        boolean wraithActor = in.rocketsCarried[actor] > 0 && maceAvailable >= 0;
+        boolean targetPopped = hasCombatTarget && foundTargetPlayerId >= 0 && players != null
+                && players.isPoppedRecently(foundTargetPlayerId);
         boolean carting = false;
         if (pvpActor) {
             int burning = in.cartTimer[actor];
@@ -625,23 +666,27 @@ public final class HumanMovementKernel {
                 out.cartTimer[actor] = (byte) (burning > 1 ? burning - 1 : -CART_PAUSE_TICKS);
             } else if (burning < 0) {
                 out.cartTimer[actor] = (byte) (burning + 1);
-            } else if (sharpFighting && hasCombatTarget && foundTargetPlayerId >= 0 && !potting && !healing
+            } else if (sharpFighting && hasCombatTarget && foundTargetPlayerId >= 0 && !potting && !buffing && !healing
+                    && (!wraithActor || targetPopped)
+                    && (!wraithActor || in.arrowsUsed[actor] < allowance(in, actor, arrows, in.arrowsCarried))
                     && SkillTier.knows(in, actor, SkillTier.Discipline.CART, SkillTier.HT4)
                     && in.pearlTimer[actor] <= 0 && apart <= CART_TO
                     && in.cartsUsed[actor] < allowance(in, actor, carts, in.cartsCarried) && in.health[actor] > CART_MIN_HEALTH
-                    && CartDoctrine.worthIt(in.health[actor] + in.absorption[actor], players.healthOf(foundTargetPlayerId), apart)
+                    && (!wraithActor || in.diveTimer[actor] <= 0)
+                    && (wraithActor || CartDoctrine.worthIt(in.health[actor] + in.absorption[actor],
+                    players.healthOf(foundTargetPlayerId), apart))
                     && (in.flags[actor] & CrowdState.GROUNDED) != 0
                     && tick - lastCart.getOrDefault(foundTargetPlayerId, -1_000L) >= CART_GAP_TICKS
                     && Perception.canSee(collisionFor(in, actor, collisionWorlds), in.x[actor], in.y[actor],
+                    in.z[actor], foundTargetX, foundTargetY, foundTargetZ)
+                    && cartSpot(out, actor, collisionFor(in, actor, collisionWorlds), in.x[actor], in.y[actor],
                     in.z[actor], foundTargetX, foundTargetY, foundTargetZ)) {
                 carting = true;
-                out.cartX[actor] = Math.floor(foundTargetX) + 0.5;
-                out.cartY[actor] = foundTargetY;
-                out.cartZ[actor] = Math.floor(foundTargetZ) + 0.5;
                 out.cartTimer[actor] = CART_TICKS;
                 out.cartsUsed[actor]++;
                 out.damageEvents[actor] |= NpcDamage.EVENT_CART;
                 lastCart.put(foundTargetPlayerId, tick);
+                if (wraithActor && players != null) players.consumePopped(foundTargetPlayerId);
             }
         }
 
@@ -791,12 +836,42 @@ public final class HumanMovementKernel {
             }
         }
 
-        // Humanized bots stay grounded: no rocket elytra dives, wind-charge launches, or ender pearl teleports.
-        out.diveTimer[actor] = 0;
         out.windTimer[actor] = 0;
         out.pearlTimer[actor] = 0;
+        int maceSlot = maceAvailable;
+        if (pvpActor && wraithActor) {
+            int since = in.diveTimer[actor];
+            if (since < 0) {
+                since++;
+                if (since == 0 && (in.flags[actor] & CrowdState.GROUNDED) == 0 && in.vy[actor] < 0.25f) {
+                    // Transition straight out of a Wind Burst bounce back into Elytra glide
+                    since = ROCKET_CLIMB_TICKS + 1;
+                    out.knockbackTicks[actor] = 0;
+                    out.knockbackVelocityX[actor] = out.knockbackVelocityZ[actor] = 0.0f;
+                    out.flags[actor] |= CrowdState.GLIDING;
+                } else {
+                    out.diveTimer[actor] = since;
+                }
+            }
+            boolean waitToCart = targetPopped && apart <= 6.5 && !potting && !buffing && !healing;
+            if (since == 0 && sharpFighting && hasCombatTarget && foundTargetPlayerId >= 0
+                    && !potting && !buffing && !healing && !carting && !crystalling && !waitToCart
+                    && SkillTier.knows(in, actor, SkillTier.Discipline.MACE, SkillTier.HT4)
+                    && apart <= ROCKET_TO && in.rocketsUsed[actor] < in.rocketsCarried[actor]
+                    && in.health[actor] > CART_MIN_HEALTH
+                    && (in.flags[actor] & CrowdState.IN_COBWEB) == 0
+                    && openAbove(collisionFor(in, actor, collisionWorlds), in.x[actor], in.y[actor], in.z[actor])) {
+                since = 1;
+            }
+            if (since > 0) {
+                rocketDive(in, out, actor, since, maceSlot, collisionFor(in, actor, collisionWorlds),
+                        hasCombatTarget, reach, players, playerCount, tick, dt, personality);
+                return;
+            }
+        } else {
+            out.diveTimer[actor] = 0;
+        }
         boolean diving = false;
-        int maceSlot = -1;
         boolean throwing = false;
 
         boolean targetBusy = false;
@@ -864,6 +939,7 @@ public final class HumanMovementKernel {
                 out.damageEvents[actor] |= NpcDamage.EVENT_BOW_DRAW;
             } else if (sharpFighting && hasCombatTarget && foundTargetPlayerId >= 0 && !potting && !healing
                     && !carting && !throwing && in.pearlTimer[actor] <= 0 && apart >= SHOOT_FROM && apart <= SHOOT_TO
+                    && (!wraithActor || in.rocketsUsed[actor] >= in.rocketsCarried[actor])
                     && in.arrowsUsed[actor] < allowance(in, actor, arrows, in.arrowsCarried) && Math.floorMod(in.entityId[actor] * 3L + tick, 5L) == 0L
                     && tick - lastShot.getOrDefault(foundTargetPlayerId, -1_000L) >= SHOT_GAP_TICKS
                     && Perception.canSee(collisionFor(in, actor, collisionWorlds), in.x[actor], in.y[actor],
@@ -917,15 +993,114 @@ public final class HumanMovementKernel {
             if (pearlSlot >= 0) desiredSlot = pearlSlot;
             draw = 0;
         }
+        boolean blockingMace = false;
+        double diverX = 0.0, diverY = 0.0, diverZ = 0.0;
+        if (pvpActor && in.hasShield[actor] != 0 && in.shieldDisabledTicks[actor] == 0 && players != null) {
+            int nearestDiver = -1;
+            double bestDiverDistSq = 26.0 * 26.0;
+            int limit = Math.min(playerCount, players.count);
+            for (int p = 0; p < limit; p++) {
+                if (!players.elyMacerDiving[p] || !players.fair(p, in.rank[actor])
+                        || players.worldIndex[p] != in.worldIndex[actor]) continue;
+                double ddx = players.x[p] - in.x[actor], ddz = players.z[p] - in.z[actor];
+                double dSq = ddx * ddx + ddz * ddz;
+                if (dSq < bestDiverDistSq) {
+                    bestDiverDistSq = dSq;
+                    nearestDiver = p;
+                }
+            }
+            if (nearestDiver < 0) {
+                out.maceReactTicks[actor] = 0;
+            } else {
+                int react = in.maceReactTicks[actor];
+                if (react == 0) {
+                    boolean willBlock = (nextRandom(out, actor) & 1) == 0;
+                    out.maceReactTicks[actor] = (byte) (willBlock ? 2 + Math.floorMod(in.entityId[actor], 2) : -1);
+                } else if (react > 1) {
+                    out.maceReactTicks[actor] = (byte) (react - 1);
+                } else if (react == 1) {
+                    out.maceReactTicks[actor] = 1;
+                    blockingMace = true;
+                    diverX = players.x[nearestDiver];
+                    diverY = players.y[nearestDiver];
+                    diverZ = players.z[nearestDiver];
+                }
+            }
+        } else {
+            out.maceReactTicks[actor] = 0;
+        }
+
+        boolean blockingCart = false;
+        double nearCartX = 0.0, nearCartY = 0.0, nearCartZ = 0.0;
+        if (pvpActor && in.hasShield[actor] != 0 && in.shieldDisabledTicks[actor] == 0 && cartThreatCount > 0) {
+            int nearestCart = -1;
+            double bestCartDistSq = 9.0 * 9.0;
+            for (int c = 0; c < cartThreatCount; c++) {
+                if (cartThreatWorld[c] != in.worldIndex[actor]) continue;
+                double cdx = cartThreatX[c] - in.x[actor], cdy = cartThreatY[c] - in.y[actor], cdz = cartThreatZ[c] - in.z[actor];
+                double dSq = cdx * cdx + cdy * cdy + cdz * cdz;
+                if (dSq < bestCartDistSq) {
+                    bestCartDistSq = dSq;
+                    nearestCart = c;
+                }
+            }
+            if (nearestCart < 0) {
+                out.cartReactTicks[actor] = 0;
+                out.cartThreatId[actor] = 0;
+            } else {
+                int cid = cartThreatIds[nearestCart];
+                if (in.cartThreatId[actor] != cid) {
+                    out.cartThreatId[actor] = cid;
+                    int mix = (in.entityId[actor] * 0x9E3779B9) ^ (cid * 0x85EBCA6B);
+                    mix ^= mix >>> 15;
+                    boolean willBlock = Math.floorMod(mix, 10) == 0;
+                    out.cartReactTicks[actor] = (byte) (willBlock ? 2 + Math.floorMod(in.entityId[actor], 2) : -1);
+                } else if (in.cartReactTicks[actor] > 1) {
+                    out.cartReactTicks[actor] = (byte) (in.cartReactTicks[actor] - 1);
+                } else if (in.cartReactTicks[actor] == 1) {
+                    out.cartReactTicks[actor] = 1;
+                    blockingCart = true;
+                    nearCartX = cartThreatX[nearestCart];
+                    nearCartY = cartThreatY[nearestCart];
+                    nearCartZ = cartThreatZ[nearestCart];
+                }
+            }
+        } else {
+            out.cartReactTicks[actor] = 0;
+            out.cartThreatId[actor] = 0;
+        }
+
         if (potting || buffing) {
+            blockingMace = false;
+            blockingCart = false;
             draw = 0;
         }
-        if (carting || crystalling) desiredSlot = held;
+        int shieldSlot = findItemKind(in, actor, ItemKinds.SHIELD);
+        if ((blockingMace || blockingCart) && shieldSlot >= 0) {
+            desiredSlot = shieldSlot;
+            draw = 0;
+        }
+        int cartAge = carting ? CART_TICKS - Math.max(0, out.cartTimer[actor]) : -1;
+        boolean cartDrawingBow = carting && in.flameBow[actor] != 0 && cartAge <= CART_BOW_DRAW_AGE && bowSlot >= 0;
+        if (cartDrawingBow) {
+            desiredSlot = bowSlot;
+            draw = 0;
+        } else if (carting) {
+            int railSlot = findItemKind(in, actor, ItemKinds.RAIL);
+            int minecartSlot = findItemKind(in, actor, ItemKinds.TNT_MINECART);
+            if (cartAge >= 10 && minecartSlot >= 0) desiredSlot = minecartSlot;
+            else if (railSlot >= 0) desiredSlot = railSlot;
+            else desiredSlot = held;
+            draw = 0;
+        } else if (crystalling) {
+            desiredSlot = held;
+        }
         if (diving) {
             desiredSlot = maceSlot;
             draw = 0;
         }
-        if (held != desiredSlot && (hasCombatTarget || healing || throwing || drawing) && !potting && !buffing) {
+        if (held != desiredSlot && (hasCombatTarget || healing || throwing || drawing || blockingMace || blockingCart || carting)
+                && !potting && !buffing) {
             out.hotbarSlot[actor] = (byte) desiredSlot;
             out.dirtyEquipmentMask[actor] |= 1;
 
@@ -957,6 +1132,20 @@ public final class HumanMovementKernel {
         if (toCover) {
             out.itemUseState[actor] = 0;
             out.itemUseTicks[actor] = 0;
+        } else if (blockingCart) {
+            double aimX = nearCartX - in.x[actor];
+            double aimY = nearCartY + 0.3 - (in.y[actor] + 1.62);
+            double aimZ = nearCartZ - in.z[actor];
+            double flat = Math.hypot(aimX, aimZ);
+            if (flat > 1.0e-4) out.desiredYaw[actor] = (float) Math.toDegrees(Math.atan2(-aimX, aimZ));
+            out.desiredPitch[actor] = (float) -Math.toDegrees(Math.atan2(aimY, Math.max(1.0e-4, flat)));
+        } else if (blockingMace) {
+            double aimX = diverX - in.x[actor];
+            double aimY = diverY + 1.0 - (in.y[actor] + 1.62);
+            double aimZ = diverZ - in.z[actor];
+            double flat = Math.hypot(aimX, aimZ);
+            if (flat > 1.0e-4) out.desiredYaw[actor] = (float) Math.toDegrees(Math.atan2(-aimX, aimZ));
+            out.desiredPitch[actor] = (float) -Math.toDegrees(Math.atan2(aimY, Math.max(1.0e-4, flat)));
         } else if (potting || buffing) {
             out.itemUseState[actor] = 0;
             out.itemUseTicks[actor] = 0;
@@ -973,15 +1162,23 @@ public final class HumanMovementKernel {
                 out.itemUseState[actor] = 1;
                 out.itemUseTicks[actor] = (byte) useTicks;
             }
+        } else if (cartDrawingBow) {
+            out.itemUseState[actor] = 1;
+            out.itemUseTicks[actor] = (byte) Math.min(10, cartAge + 1);
         } else if (drawing) {
             out.itemUseState[actor] = 1;
             out.itemUseTicks[actor] = (byte) Math.min(100, (in.itemUseTicks[actor] & 0xff) + 1);
+        } else if (blockingMace || blockingCart) {
+            if (out.itemUseState[actor] != 2) out.itemUseTicks[actor] = 0;
+            else if ((out.itemUseTicks[actor] & 0xff) < 100) out.itemUseTicks[actor]++;
+            out.itemUseState[actor] = 2;
         } else if (hasCombatTarget) {
-            shieldingArrows = targetDrawingBow && apart > reach && in.hasShield[actor] != 0
+            boolean offhandShield = in.hasShield[actor] == 1;
+            shieldingArrows = offhandShield && targetDrawingBow && apart > reach
                     && in.shieldDisabledTicks[actor] == 0;
             byte use = (byte) (shieldingArrows
-                    || !pressing && FighterBrain.raisesShield(out, actor, apart, reach, tick)
-                    || sharpFighting && apart <= reach + 1.5 && watched(in, actor, players)
+                    || offhandShield && !pressing && FighterBrain.raisesShield(out, actor, apart, reach, tick)
+                    || offhandShield && sharpFighting && apart <= reach + 1.5 && watched(in, actor, players)
                     && FighterBrain.canBlock(out, actor) ? 2 : 0);
             if (out.itemUseState[actor] != use) out.itemUseTicks[actor] = 0;
             else if (use != 0 && (out.itemUseTicks[actor] & 0xff) < 100) out.itemUseTicks[actor]++;
@@ -1063,10 +1260,31 @@ public final class HumanMovementKernel {
             double flat = Math.hypot(aimX, aimZ);
             if (flat > 1.0e-4) out.desiredYaw[actor] = (float) Math.toDegrees(Math.atan2(-aimX, aimZ));
             out.desiredPitch[actor] = (float) -Math.toDegrees(Math.atan2(aimY, Math.max(1.0e-4, flat)));
+        } else if (cartDrawingBow) {
+            double aimX = out.cartX[actor] - in.x[actor];
+            double aimY = out.cartY[actor] + 2.4 - (in.y[actor] + 1.62);
+            double aimZ = out.cartZ[actor] - in.z[actor];
+            double flat = Math.hypot(aimX, aimZ);
+            if (flat > 1.0e-4) out.desiredYaw[actor] = (float) Math.toDegrees(Math.atan2(-aimX, aimZ));
+            out.desiredPitch[actor] = (float) -Math.toDegrees(Math.atan2(aimY, Math.max(1.0e-4, flat)));
         } else if (carting) {
             double aimX = out.cartX[actor] - in.x[actor];
             double aimY = out.cartY[actor] + 0.25 - (in.y[actor] + 1.62);
             double aimZ = out.cartZ[actor] - in.z[actor];
+            double flat = Math.hypot(aimX, aimZ);
+            if (flat > 1.0e-4) out.desiredYaw[actor] = (float) Math.toDegrees(Math.atan2(-aimX, aimZ));
+            out.desiredPitch[actor] = (float) -Math.toDegrees(Math.atan2(aimY, Math.max(1.0e-4, flat)));
+        } else if (blockingCart) {
+            double aimX = nearCartX - in.x[actor];
+            double aimY = nearCartY + 0.3 - (in.y[actor] + 1.62);
+            double aimZ = nearCartZ - in.z[actor];
+            double flat = Math.hypot(aimX, aimZ);
+            if (flat > 1.0e-4) out.desiredYaw[actor] = (float) Math.toDegrees(Math.atan2(-aimX, aimZ));
+            out.desiredPitch[actor] = (float) -Math.toDegrees(Math.atan2(aimY, Math.max(1.0e-4, flat)));
+        } else if (blockingMace) {
+            double aimX = diverX - in.x[actor];
+            double aimY = diverY + 1.0 - (in.y[actor] + 1.62);
+            double aimZ = diverZ - in.z[actor];
             double flat = Math.hypot(aimX, aimZ);
             if (flat > 1.0e-4) out.desiredYaw[actor] = (float) Math.toDegrees(Math.atan2(-aimX, aimZ));
             out.desiredPitch[actor] = (float) -Math.toDegrees(Math.atan2(aimY, Math.max(1.0e-4, flat)));
@@ -1126,7 +1344,8 @@ public final class HumanMovementKernel {
                 if (wanderActor && in.wanderPauseTicks[actor] > 0) speed = 0.0;
             } else {
 
-                double closeTo = pressing || targetBusy ? Math.min(1.6, reach - 0.9) : reach - 0.5;
+                double ringJitter = (((in.entityId[actor] * 0x9E3779B9 + (int) (tick / 35L) * 0x85EBCA6B) >>> 24) / 255.0 - 0.5) * 0.45;
+                double closeTo = Math.max(0.9, (pressing || targetBusy ? Math.min(1.6, reach - 0.9) : reach - 0.5) + ringJitter);
                 if (shieldingArrows && !noSlowdown) {
                     speed = 2.2;
                     out.flags[actor] &= ~CrowdState.SPRINTING;
@@ -1137,7 +1356,7 @@ public final class HumanMovementKernel {
 
                     speed = (in.flags[actor] & CrowdState.SPRINTING) != 0 ? SPRINT_SPEED : WALK_SPEED;
                 } else {
-                    speed = distance < 1.6 ? -1.5 : 0.0;
+                    speed = distance < 1.6 + ringJitter * 0.5 ? -1.5 : 0.0;
                     out.flags[actor] &= ~CrowdState.SPRINTING;
                 }
                 speed *= movementSpeed;
@@ -1216,14 +1435,16 @@ public final class HumanMovementKernel {
                         strafeSide = (byte) read;
                         strafeTicks = 0;
 
-                    } else if (strafeTicks >= 14 + Math.floorMod(in.entityId[actor] * 7L + (tick - strafeTicks) / 8L,
-                            13L)) {
+                    } else if (strafeTicks >= 9 + Math.floorMod(
+                            (in.entityId[actor] * 7L + (tick - strafeTicks) * 13L) ^ nextRandom(out, actor), 15L)) {
                         strafeTicks = 0;
-                        strafeSide = (byte) -strafeSide;
+                        int flipRoll = Math.floorMod(nextRandom(out, actor), 10);
+                        strafeSide = (byte) (flipRoll == 0 ? 0 : flipRoll <= 8 ? -strafeSide : strafeSide);
                     }
                     out.strafeTicks[actor] = strafeTicks;
                     out.strafeSide[actor] = strafeSide;
-                    double strafePower = 0.7 + GenomeTraits.trait(personality, GenomeTraits.STRAFE_BIAS) * (1.0 / 255.0);
+                    double strafeJitter = ((nextRandom(out, actor) & 0xff) / 255.0 - 0.5) * 0.35;
+                    double strafePower = Math.max(0.45, 0.7 + GenomeTraits.trait(personality, GenomeTraits.STRAFE_BIAS) * (1.0 / 255.0) + strafeJitter);
                     moveX += lateralX * strafeSide * strafePower;
                     moveZ += lateralZ * strafeSide * strafePower;
                 } else if (distance < FLANK_FROM && !pressing
@@ -1248,14 +1469,15 @@ public final class HumanMovementKernel {
                 && !carting && !potting && (!healing || noSlowdown);
         if (duelling && !drawing && distance > WEAVE_FROM && watched(in, actor, players)
                 && SkillTier.knows(in, actor, SkillTier.Discipline.SWORD, SkillTier.LT3)) {
-
-            double side = ((tick + in.entityId[actor] * 13L) / 18L & 1L) == 0L ? 1.0 : -1.0;
-            moveX += -dz / distance * side * WEAVE_SPEED;
-            moveZ += dx / distance * side * WEAVE_SPEED;
+            long weavePeriod = 13L + Math.floorMod(in.entityId[actor] * 31L + personality, 11L);
+            double side = ((tick + in.entityId[actor] * 17L) / weavePeriod & 1L) == 0L ? 1.0 : -1.0;
+            double speedMod = 0.8 + ((Math.floorMod(in.entityId[actor] * 13L + tick / 23L, 5L)) * 0.1);
+            moveX += -dz / distance * side * WEAVE_SPEED * speedMod;
+            moveZ += dx / distance * side * WEAVE_SPEED * speedMod;
         }
         if (drawing) {
-
-            double side = ((tick + in.entityId[actor] * 13L) / 12L & 1L) == 0L ? 1.0 : -1.0;
+            long bowPeriod = 10L + Math.floorMod(in.entityId[actor] * 19L, 9L);
+            double side = ((tick + in.entityId[actor] * 13L) / bowPeriod & 1L) == 0L ? 1.0 : -1.0;
             moveX = distance > 0.05 ? -dz / distance * side * 3.0 : 0.0;
             moveZ = distance > 0.05 ? dx / distance * side * 3.0 : 0.0;
             out.flags[actor] &= ~CrowdState.SPRINTING;
@@ -1312,9 +1534,15 @@ public final class HumanMovementKernel {
         if (carting) {
             double fromX = in.x[actor] - out.cartX[actor], fromZ = in.z[actor] - out.cartZ[actor];
             double gap = Math.sqrt(fromX * fromX + fromZ * fromZ);
-            boolean clear = gap >= CART_CLEAR;
-            moveX = clear || gap < 1.0e-6 ? 0.0 : fromX / gap * 5.6 * movementSpeed;
-            moveZ = clear || gap < 1.0e-6 ? 0.0 : fromZ / gap * 5.6 * movementSpeed;
+            if (cartAge < CART_PLACE_DONE_AGE) {
+                boolean stepCloser = gap > 3.3;
+                moveX = stepCloser && gap > 1.0e-6 ? -fromX / gap * WALK_SPEED * movementSpeed : 0.0;
+                moveZ = stepCloser && gap > 1.0e-6 ? -fromZ / gap * WALK_SPEED * movementSpeed : 0.0;
+            } else {
+                boolean clear = gap >= CART_CLEAR;
+                moveX = clear || gap < 1.0e-6 ? 0.0 : fromX / gap * 5.6 * movementSpeed;
+                moveZ = clear || gap < 1.0e-6 ? 0.0 : fromZ / gap * 5.6 * movementSpeed;
+            }
         }
 
         separation(actor, in, activeCount);
@@ -1405,9 +1633,14 @@ public final class HumanMovementKernel {
         }
         out.pathTicks[actor] = (byte) pathTicks;
 
-        int drop = aware && foundTargetY < in.y[actor] - 2.0 && in.health[actor] > 10.0f
+        int drop = aware && !targetOverVoid && foundTargetY < in.y[actor] - 2.0 && in.health[actor] > 10.0f
                 ? Footing.CHASE_DROP : Footing.SAFE_DROP;
         if (collision != null && wanted > 0.1 && in.knockbackTicks[actor] == 0) {
+            if (pathTicks > 0 && Footing.dropsIntoVoid(collision, floorBlock(in.pathGoalX[actor]),
+                    floorBlock(in.y[actor]), floorBlock(in.pathGoalZ[actor]))) {
+                pathTicks = 0;
+                out.pathTicks[actor] = 0;
+            }
             if (pathTicks > 0 && !drawing && !retreating) {
                 double wx = in.pathGoalX[actor] - in.x[actor];
                 double wz = in.pathGoalZ[actor] - in.z[actor];
@@ -1482,9 +1715,22 @@ public final class HumanMovementKernel {
             float alpha = redirected ? 1.0f : (float) (1.0 - Math.exp(-8.0 * dt));
             float desiredVx = in.vx[actor] + ((float) moveX - in.vx[actor]) * alpha;
             float desiredVz = in.vz[actor] + ((float) moveZ - in.vz[actor]) * alpha;
+            boolean nearVoid = (in.flags[actor] & CrowdState.GROUNDED) != 0 && collision != null
+                    && Footing.nearVoidEdge(collision, in.x[actor], in.y[actor], in.z[actor]);
+            if (nearVoid) {
+                out.flags[actor] |= CrowdState.CROUCHING;
+                out.flags[actor] &= ~(CrowdState.SPRINTING | CrowdState.JUMP_REQUESTED);
+                int fy = floorBlock(in.y[actor] + 0.1);
+                if (Footing.dropsIntoVoid(collision, floorBlock(in.x[actor] + desiredVx * dt), fy, floorBlock(in.z[actor]))) {
+                    desiredVx = 0.0f;
+                }
+                if (Footing.dropsIntoVoid(collision, floorBlock(in.x[actor]), fy, floorBlock(in.z[actor] + desiredVz * dt))) {
+                    desiredVz = 0.0f;
+                }
+            }
             float steeringVx = desiredVx, steeringVz = desiredVz;
-            boolean jumpRequested = (in.flags[actor] & CrowdState.JUMP_REQUESTED) != 0;
-            if (!jumpRequested && (in.flags[actor] & CrowdState.GROUNDED) != 0
+            boolean jumpRequested = !nearVoid && (in.flags[actor] & CrowdState.JUMP_REQUESTED) != 0;
+            if (!nearVoid && !jumpRequested && (in.flags[actor] & CrowdState.GROUNDED) != 0
                     && (out.flags[actor] & CrowdState.CROUCHING) == 0 && collision != null
                     && shouldJumpAhead(collision, in.x[actor], in.y[actor], in.z[actor], steeringVx, steeringVz)) {
                 jumpRequested = true;
@@ -1515,7 +1761,8 @@ public final class HumanMovementKernel {
             } else {
                 out.digTimer[actor] = 0;
             }
-            if (horizBlocked && (out.flags[actor] & CrowdState.GROUNDED) != 0 && collision != null
+            if (!nearVoid && (out.flags[actor] & CrowdState.CROUCHING) == 0 && horizBlocked
+                    && (out.flags[actor] & CrowdState.GROUNDED) != 0 && collision != null
                     && !TerrainCollision.collidesBox(collision, out.x[actor], out.y[actor] + 1.05, out.z[actor])) {
                 out.flags[actor] |= CrowdState.JUMP_REQUESTED;
             }
@@ -1543,7 +1790,7 @@ public final class HumanMovementKernel {
         if (in.blindnessTicks[actor] > 0 || (in.slownessTicks[actor] > 0 && in.slownessAmplifier[actor] >= 6)) {
             out.flags[actor] &= ~CrowdState.SPRINTING;
         }
-        int swingStyle = hasCombatTarget ? Math.floorMod(in.entityId[actor] + in.swings[actor], 3) : -1;
+        int swingStyle = hasCombatTarget ? Math.floorMod((in.entityId[actor] * 31L) ^ ((in.swings[actor] & 0xffL) * 17L) ^ personality, 3) : -1;
         boolean critPlanned = swingStyle == 1 && !healing && !potting && !carting && !knocked;
         boolean sprintPlanned = swingStyle == 2 && !healing && !potting && !carting && !knocked;
 
@@ -1571,12 +1818,7 @@ public final class HumanMovementKernel {
                 && (!diving || in.fallDistance[actor] >= SMASH_FROM)
                 && FighterBrain.facing(out.yaw[actor], out.desiredYaw[actor])
                 && Perception.canSee(collision, in.x[actor], in.y[actor], in.z[actor], targetX, targetY, targetZ)) {
-            if (diving) {
-                out.attackDamage[actor] += smashBonus(in.fallDistance[actor]);
-                out.damageEvents[actor] |= NpcDamage.EVENT_SMASH;
-                out.fallDistance[actor] = 0.0f;
-            }
-
+            boolean hitLanded = !wraithActor || wraithHits(in.entityId[actor], in.swings[actor], tick);
             SkillTier tier = SkillTier.of(in, actor);
             int late = tier == null ? 0
                     : (int) Math.floorMod(in.entityId[actor] * 31L + tick * 17L, tier.hesitationTicks() + 1L);
@@ -1586,14 +1828,21 @@ public final class HumanMovementKernel {
             int baseCd = Math.max(1, (int) Math.round(out.attackCooldownPeriod[actor] / Math.max(0.2, hasteMult)));
             out.attackCooldown[actor] = baseCd + late;
             out.quickDraw[actor] = (byte) (out.quickDraw[actor] > 0 ? -out.quickDraw[actor] : 0);
-            out.flags[actor] |= CrowdState.ATTACK_INTENT;
             out.swings[actor] = (byte) (in.swings[actor] + 1);
-            out.hitStreak[actor] = out.streakTicks[actor] = 0;
-            if (sharpFighting) {
+            if (hitLanded) {
+                if (diving && out.weaponKindByHotbar[actor * CrowdState.HOTBAR_SIZE + (out.hotbarSlot[actor] & 0xff)] == ItemKinds.MACE) {
+                    out.damageEvents[actor] |= NpcDamage.EVENT_SMASH;
+                }
+                out.flags[actor] |= CrowdState.ATTACK_INTENT;
+                out.hitStreak[actor] = out.streakTicks[actor] = 0;
+                if (sharpFighting) {
 
-                int side = out.strafeSide[actor] != 0 ? out.strafeSide[actor] : (in.entityId[actor] & 1) == 0 ? 1 : -1;
-                out.strafeSide[actor] = (byte) -side;
-                out.strafeTicks[actor] = 0;
+                    int side = out.strafeSide[actor] != 0 ? out.strafeSide[actor] : (in.entityId[actor] & 1) == 0 ? 1 : -1;
+                    out.strafeSide[actor] = (byte) -side;
+                    out.strafeTicks[actor] = 0;
+                }
+            } else {
+                out.flags[actor] |= CrowdState.ANIMATE_INTENT;
             }
         }
         if (in.habits[actor] != 0) {
@@ -1602,80 +1851,324 @@ public final class HumanMovementKernel {
     }
 
     private void rocketDive(CrowdState in, CrowdState out, int actor, int since, int mace,
-                            CollisionWorldCache collision, boolean hasTarget, double reach) {        out.diveTimer[actor] = since + 1;
+                            CollisionWorldCache collision, boolean hasTarget, double reach,
+                            PlayerSnapshot players, int playerCount, long tick, float dt, long personality) {        out.diveTimer[actor] = since + 1;
         out.knockbackTicks[actor] = 0;
         out.knockbackVelocityX[actor] = out.knockbackVelocityZ[actor] = 0.0f;
         out.bowTimer[actor] = 0;
         out.itemUseState[actor] = 0;
         out.flags[actor] &= ~(CrowdState.SPRINTING | CrowdState.CROUCHING | CrowdState.JUMP_REQUESTED);
-        if (mace >= 0 && (in.hotbarSlot[actor] & 0xff) != mace) {
-            out.hotbarSlot[actor] = (byte) mace;
-            out.dirtyEquipmentMask[actor] |= 1;
-        }
         double dx = hasTarget ? foundTargetX - in.x[actor] : 0.0, dz = hasTarget ? foundTargetZ - in.z[actor] : 0.0;
         double flat = Math.hypot(dx, dz);
-        boolean climbing = since <= ROCKET_CLIMB_TICKS && hasTarget && in.y[actor] - foundTargetY < ROCKET_HEIGHT;
-        if (!climbing && since <= ROCKET_CLIMB_TICKS) out.diveTimer[actor] = ROCKET_CLIMB_TICKS + 1;
-        double vy, speed;
-        if (climbing) {
-            vy = Math.min(0.9, Math.max(0.3, in.vy[actor] + 0.2));
-            speed = Math.min(0.6, flat);
-        } else if (hasTarget && since < ROCKET_LONGEST && in.y[actor] >= foundTargetY - 0.5) {
-            vy = Math.max(-1.1, in.vy[actor] - 0.12);
-
-            double ticks = Math.max(1.0, (in.y[actor] - foundTargetY - 1.5) / Math.max(0.2, -vy));
-            speed = Math.min(1.5, flat / ticks);
+        double dist3d = hasTarget ? Math.sqrt(dx * dx + Math.pow(foundTargetY - in.y[actor], 2) + dz * dz) : 99.0;
+        double vx_t = in.vx[actor] / 20.0, vy_t = in.vy[actor], vz_t = in.vz[actor] / 20.0;
+        double totalSpeed = Math.sqrt(vx_t * vx_t + vy_t * vy_t + vz_t * vz_t);
+        int boost = in.rocketBoostTicks[actor] & 0xff;
+        long diveSeed = (in.entityId[actor] * 0x9E3779B97F4A7C15L) ^ ((in.swings[actor] & 0xffL) * 131L);
+        int climbTicks = (ROCKET_CLIMB_TICKS - 4) + Math.floorMod(diveSeed, 9);
+        double climbHeight = (ROCKET_HEIGHT - 2.5) + Math.floorMod(diveSeed >>> 8, 9);
+        float climbPitch = -55.0f - Math.floorMod(diveSeed >>> 16, 14);
+        double bankSign = (diveSeed & 1L) == 0L ? 1.0 : -1.0;
+        double bankMaxDeg = 12.0 + Math.floorMod(diveSeed >>> 20, 14);
+        boolean climbing = since <= 4 || (since <= climbTicks && hasTarget && in.y[actor] - foundTargetY < climbHeight);
+        if (since == 1) {
+            boost = 0;
+        } else if (since == 4 && in.rocketsUsed[actor] < in.rocketsCarried[actor]) {
+            boost = 18;
+            out.rocketsUsed[actor]++;
+            out.damageEvents[actor] |= NpcDamage.EVENT_ROCKET;
+            out.flags[actor] |= CrowdState.ANIMATE_INTENT;
+        }
+        if (!climbing && hasTarget && since < ROCKET_LONGEST - 20 && foundTargetY > in.y[actor] + 4.0 && dist3d > 7.0) {
+            climbing = true;
+            out.diveTimer[actor] = 5;
+            if (boost == 0 && totalSpeed < 0.85 && in.rocketsUsed[actor] < in.rocketsCarried[actor]) {
+                boost = 18;
+                out.rocketsUsed[actor]++;
+                out.damageEvents[actor] |= NpcDamage.EVENT_ROCKET;
+                out.flags[actor] |= CrowdState.ANIMATE_INTENT;
+            }
+        }
+        if (!climbing && since <= climbTicks) {
+            out.diveTimer[actor] = climbTicks + 1;
+            if (boost == 0 && flat > 10.0 && in.rocketsUsed[actor] < in.rocketsCarried[actor]) {
+                boost = 14;
+                out.rocketsUsed[actor]++;
+                out.damageEvents[actor] |= NpcDamage.EVENT_ROCKET;
+                out.flags[actor] |= CrowdState.ANIMATE_INTENT;
+            }
+        }
+        boolean stunPending = in.stunSlamPending[actor] != 0;
+        out.stunSlamPending[actor] = 0;
+        boolean wasGliding = (in.flags[actor] & CrowdState.GLIDING) != 0;
+        boolean swapToMaceChest = stunPending || (hasTarget && !climbing && vy_t < -0.15
+                && (dist3d <= SWAP_MACE_AT || (!wasGliding && since > climbTicks && dist3d <= 5.2)));
+        if (swapToMaceChest) {
+            out.flags[actor] &= ~CrowdState.GLIDING;
+            boost = 0;
+            if (mace >= 0 && (in.hotbarSlot[actor] & 0xff) != mace) {
+                out.hotbarSlot[actor] = (byte) mace;
+                out.dirtyEquipmentMask[actor] |= 1;
+            }
         } else {
+            out.flags[actor] |= CrowdState.GLIDING;
+            int rocketSlot = findItemKind(in, actor, ItemKinds.ROCKET);
+            int targetSlot = rocketSlot >= 0 ? rocketSlot : mace;
+            if (targetSlot >= 0 && (in.hotbarSlot[actor] & 0xff) != targetSlot) {
+                out.hotbarSlot[actor] = (byte) targetSlot;
+                out.dirtyEquipmentMask[actor] |= 1;
+            }
+        }
 
-            vy = Math.max(-0.3, in.vy[actor] - 0.08);
-            speed = Math.min(0.4, flat);
+        float aimYaw = in.desiredYaw[actor];
+        if (hasTarget && flat > 1.0e-4) {
+            aimYaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+            if (flat > 8.0 && !swapToMaceChest) {
+                double curveFade = Math.min(1.0, (flat - 8.0) / 14.0);
+                double wave = climbing ? Math.sin(since * 0.22 + (in.entityId[actor] & 7)) : Math.sin(since * 0.14);
+                aimYaw = CrowdState.wrapDegrees(aimYaw + (float) (bankSign * bankMaxDeg * curveFade * (0.55 + 0.45 * wave)));
+            }
+            out.desiredYaw[actor] = aimYaw;
         }
-        double mx = flat > 1.0e-6 ? dx / flat * speed : 0.0, mz = flat > 1.0e-6 ? dz / flat * speed : 0.0;
-        TerrainCollision.fly(collision, in, out, actor, mx, mz, vy);
-        if (climbing && out.y[actor] == in.y[actor]) out.diveTimer[actor] = ROCKET_CLIMB_TICKS + 1;
-        out.vx[actor] = (float) (mx * 20.0);
-        out.vz[actor] = (float) (mz * 20.0);
-        out.vy[actor] = (float) vy;
+        float aimPitch;
+        if (since <= 3) {
+            aimPitch = -40.0f;
+        } else if (climbing) {
+            aimPitch = climbPitch;
+        } else if (hasTarget && since < ROCKET_LONGEST) {
+            double aimDy = (foundTargetY + 0.5) - in.y[actor];
+            aimPitch = clamp((float) -Math.toDegrees(Math.atan2(aimDy, Math.max(0.25, flat))), -65.0f, 82.0f);
+        } else {
+            aimPitch = 20.0f;
+        }
+        out.desiredPitch[actor] = aimPitch;
+        int aimStyle = GenomeTraits.trait(personality, GenomeTraits.AIM_STYLE);
+        float omega = GenomeTraits.aimOmega(aimStyle) * (float) headTracking;
+        integrateSpring(in.yaw[actor], in.yawVelocity[actor],
+                CrowdState.wrapDegrees(aimYaw), omega, dt,
+                out.yaw, out.yawVelocity, actor, true);
+        integrateSpring(in.pitch[actor], in.pitchVelocity[actor],
+                aimPitch, omega, dt,
+                out.pitch, out.pitchVelocity, actor, false);
+
+        double yawRad = Math.toRadians(out.yaw[actor]);
+        double pitchRad = Math.toRadians(out.pitch[actor]);
+        double cosPitch = Math.cos(pitchRad);
+        double lx = -Math.sin(yawRad) * cosPitch;
+        double ly = -Math.sin(pitchRad);
+        double lz = Math.cos(yawRad) * cosPitch;
+
+        if (since == 1) {
+            vy_t = 0.42;
+        } else if (since <= 3) {
+            vy_t = (vy_t - 0.08) * 0.98;
+            vx_t *= 0.91;
+            vz_t *= 0.91;
+        } else if (!swapToMaceChest) {
+            if (boost > 0) {
+                vx_t += lx * 0.1 + (lx * 1.5 - vx_t) * 0.5;
+                vy_t += ly * 0.1 + (ly * 1.5 - vy_t) * 0.5;
+                vz_t += lz * 0.1 + (lz * 1.5 - vz_t) * 0.5;
+                boost--;
+            }
+            double lookHoriz = Math.hypot(lx, lz);
+            double velHoriz = Math.hypot(vx_t, vz_t);
+            double cosSq = cosPitch * cosPitch;
+            vy_t += 0.08 * (-1.0 + cosSq * 0.75);
+            if (vy_t < 0.0 && lookHoriz > 1.0e-6) {
+                double accel = vy_t * -0.1 * cosSq;
+                vx_t += lx * accel / lookHoriz;
+                vz_t += lz * accel / lookHoriz;
+                vy_t += accel;
+            }
+            if (pitchRad < 0.0 && lookHoriz > 1.0e-6) {
+                double lift = velHoriz * -Math.sin(pitchRad) * 0.04;
+                vx_t += -lx * lift / lookHoriz;
+                vz_t += -lz * lift / lookHoriz;
+                vy_t += lift * 3.2;
+            }
+            if (lookHoriz > 1.0e-6) {
+                vx_t += (lx / lookHoriz * velHoriz - vx_t) * 0.1;
+                vz_t += (lz / lookHoriz * velHoriz - vz_t) * 0.1;
+            }
+            vx_t *= 0.9900000095367432;
+            vy_t *= 0.9800000190734863;
+            vz_t *= 0.9900000095367432;
+        } else if (stunPending && hasTarget) {
+            vy_t = Math.max(-0.55, Math.min(-0.10, (foundTargetY - in.y[actor]) * 0.45));
+            vx_t *= 0.85;
+            vz_t *= 0.85;
+        } else {
+            // Chestplate + Mace freefall: full vanilla -0.08/t gravity with preserved momentum
+            vy_t = (vy_t - 0.08) * 0.98;
+            vx_t *= 0.91;
+            vz_t *= 0.91;
+            if (hasTarget && flat > 1.0e-4) {
+                vx_t += (dx / flat) * 0.025;
+                vz_t += (dz / flat) * 0.025;
+            }
+        }
+        out.rocketBoostTicks[actor] = (byte) boost;
+
+        double beforeHoriz = Math.hypot(vx_t, vz_t);
+        TerrainCollision.fly(collision, in, out, actor, vx_t, vz_t, vy_t);
+        boolean horizCrash = out.x[actor] == in.x[actor] || out.z[actor] == in.z[actor];
+        if (out.x[actor] == in.x[actor]) vx_t = 0.0;
+        if (out.z[actor] == in.z[actor]) vz_t = 0.0;
+        if (vy_t > 0.0 && out.y[actor] == in.y[actor]) vy_t = 0.0;
+        if ((out.flags[actor] & CrowdState.GLIDING) != 0 && horizCrash) {
+            double afterHoriz = Math.hypot(vx_t, vz_t);
+            float kinetic = (float) ((beforeHoriz - afterHoriz) * 10.0 - 3.0);
+            if (kinetic > 0.0f) NpcDamage.hurt(out, actor, DamageKind.FLY_INTO_WALL, kinetic, -1);
+        }
+        if (climbing && since > 4 && out.y[actor] == in.y[actor]) {
+            out.diveTimer[actor] = ROCKET_CLIMB_TICKS + 1;
+        }
+        out.vx[actor] = (float) (vx_t * 20.0);
+        out.vz[actor] = (float) (vz_t * 20.0);
+        out.vy[actor] = (float) vy_t;
         double descent = Math.max(0.0, in.y[actor] - out.y[actor]);
-        out.fallDistance[actor] = vy < 0.0 ? (float) (in.fallDistance[actor] + descent) : 0.0f;
-        out.landedFall[actor] = 0.0f;
-        if (hasTarget) {
-            float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
-            out.yaw[actor] = out.desiredYaw[actor] = yaw;
+        boolean glidingNow = (out.flags[actor] & CrowdState.GLIDING) != 0;
+        if (stunPending || !glidingNow || vy_t < -0.5) {
+            out.fallDistance[actor] = vy_t < 0.0 || stunPending ? (float) (in.fallDistance[actor] + descent) : 0.0f;
+        } else {
+            out.fallDistance[actor] = vy_t >= 0.0 ? 0.0f : Math.min(in.fallDistance[actor], 1.0f);
         }
-        out.pitch[actor] = out.desiredPitch[actor] =
-                clamp((float) -Math.toDegrees(Math.atan2(vy, Math.max(0.01, speed))), -89.0f, 89.0f);
+        out.landedFall[actor] = 0.0f;
         out.combatTargetSlot[actor] = foundTargetSlot;
         out.combatTargetPlayerId[actor] = foundTargetPlayerId;
 
-        if (hasTarget && !climbing && mace >= 0 && in.attackCooldown[actor] <= 1 && in.fallDistance[actor] >= SMASH_FROM
-                && flat <= reach && Math.abs(foundTargetY - out.y[actor]) <= MAX_ATTACK_HEIGHT
-                && Perception.canSee(collision, in.x[actor], in.y[actor], in.z[actor], foundTargetX, foundTargetY,
-                foundTargetZ)) {
-            int weapon = actor * CrowdState.HOTBAR_SIZE + mace;
-            out.attackDamage[actor] = in.weaponDamageByHotbar[weapon] + smashBonus(in.fallDistance[actor]);
-            out.attackCooldown[actor] = Math.max(1, (int) in.weaponCooldownByHotbar[weapon]);
-            out.flags[actor] |= CrowdState.ATTACK_INTENT;
-            out.damageEvents[actor] |= NpcDamage.EVENT_SMASH;
-            out.swings[actor] = (byte) (in.swings[actor] + 1);
+        boolean targetBlocking = hasTarget && (foundTargetPlayerId >= 0
+                ? (players != null && players.isBlocking(foundTargetPlayerId))
+                : (foundTargetSlot >= 0 && in.itemUseState[foundTargetSlot] == 2
+                && in.shieldDisabledTicks[foundTargetSlot] == 0));
+        int shieldSeen = targetBlocking ? Math.min(20, Math.max(0, in.shieldObservedTicks[actor]) + 1) : 0;
+        out.shieldObservedTicks[actor] = shieldSeen;
 
-            out.fallDistance[actor] = 0.0f;
-            out.vy[actor] = 0.3f;
-            out.flags[actor] &= ~CrowdState.GROUNDED;
-            out.diveTimer[actor] = -ROCKET_PAUSE_TICKS;
+        boolean targetAirborne = foundTargetPlayerId >= 0 && players != null && isAirborneTarget(players, playerCount,
+                foundTargetPlayerId, in.worldIndex[actor], in.rank[actor]);
+        double swingReach = stunPending ? 3.0 : CombatHitRules.effectiveMeleeReach(0.25, targetAirborne,
+                in.entityId[actor] * 31L + (in.swings[actor] & 0xff));
+        int pauseCooldown = ROCKET_PAUSE_TICKS + Math.floorMod(in.entityId[actor] + in.swings[actor], 4);
+        if (hasTarget && (stunPending || (!climbing && in.attackCooldown[actor] <= 1)) && mace >= 0
+                && out.fallDistance[actor] >= SMASH_FROM
+                && CombatHitRules.withinReach(out.x[actor], out.y[actor] + 1.62, out.z[actor],
+                foundTargetX, foundTargetY, foundTargetZ, swingReach)
+                && Perception.canSee(collision, out.x[actor], out.y[actor], out.z[actor], foundTargetX, foundTargetY,
+                foundTargetZ)) {
+            out.flags[actor] &= ~CrowdState.GLIDING;
+            int axeSlot = findItemKind(in, actor, ItemKinds.AXE);
+            if (!stunPending && targetBlocking && shieldSeen >= 2 && axeSlot >= 0
+                    && wraithStunSlam(in.entityId[actor], in.swings[actor], tick)) {
+                if ((in.hotbarSlot[actor] & 0xff) != axeSlot) {
+                    out.hotbarSlot[actor] = (byte) axeSlot;
+                    out.dirtyEquipmentMask[actor] |= 1;
+                }
+                out.flags[actor] |= CrowdState.ATTACK_INTENT;
+                out.swings[actor] = (byte) (in.swings[actor] + 1);
+                out.stunSlamPending[actor] = 1;
+                out.attackCooldown[actor] = 0;
+                out.flags[actor] &= ~CrowdState.GROUNDED;
+                return;
+            }
+            if ((out.hotbarSlot[actor] & 0xff) != mace) {
+                out.hotbarSlot[actor] = (byte) mace;
+                out.dirtyEquipmentMask[actor] |= 1;
+            }
+            int weapon = actor * CrowdState.HOTBAR_SIZE + mace;
+            out.attackCooldown[actor] = Math.max(1, (int) in.weaponCooldownByHotbar[weapon]);
+            out.swings[actor] = (byte) (in.swings[actor] + 1);
+            if (stunPending || wraithHits(in.entityId[actor], in.swings[actor], tick)) {
+                out.attackDamage[actor] = in.weaponDamageByHotbar[weapon]
+                        + CombatHitRules.maceBonus(out.fallDistance[actor], in.densityByHotbar[weapon] & 0xff);
+                out.flags[actor] |= CrowdState.ATTACK_INTENT;
+                out.damageEvents[actor] |= NpcDamage.EVENT_SMASH;
+                out.flags[actor] &= ~CrowdState.GROUNDED;
+            } else {
+                out.flags[actor] |= CrowdState.ANIMATE_INTENT;
+                out.fallDistance[actor] = 0.0f;
+                out.vy[actor] = -0.25f;
+            }
+            out.diveTimer[actor] = -pauseCooldown;
             return;
         }
         out.attackCooldown[actor] = Math.max(0, in.attackCooldown[actor] - 1);
-        if ((out.flags[actor] & CrowdState.GROUNDED) != 0 && since > 1) {
-            out.diveTimer[actor] = -ROCKET_PAUSE_TICKS;
+        if ((out.flags[actor] & CrowdState.GROUNDED) != 0 && since > 3) {
+            out.flags[actor] &= ~CrowdState.GLIDING;
+            out.rocketBoostTicks[actor] = 0;
+            out.diveTimer[actor] = -pauseCooldown;
             out.fallDistance[actor] = 0.0f;
             out.vx[actor] = out.vy[actor] = out.vz[actor] = 0.0f;
         }
     }
 
+    private static boolean wraithStunSlam(int entityId, byte swings, long tick) {
+        long h = (entityId * 0x517cc1b727220a95L) ^ ((swings & 0xffL) * 0x9E3779B97F4A7C15L) ^ (tick * 0xBF58476D1CE4E5B9L);
+        h ^= (h >>> 30);
+        h *= 0xBF58476D1CE4E5B9L;
+        h ^= (h >>> 27);
+        return Math.floorMod(h, 10) < 3;
+    }
+
+    private static boolean wraithHits(int entityId, byte swings, long tick) {
+        long h = (entityId * 0x9E3779B97F4A7C15L) ^ ((swings & 0xffL) * 0xBF58476D1CE4E5B9L) ^ (tick * 0x94D049BB133111EBL);
+        h ^= (h >>> 30);
+        h *= 0xBF58476D1CE4E5B9L;
+        h ^= (h >>> 27);
+        return Math.floorMod(h, 10) < 7;
+    }
+
+    private static boolean isAirborneTarget(PlayerSnapshot players, int playerCount, int playerId, int world, byte rank) {
+        int idx = Perception.playerIndex(players, playerCount, playerId, world, rank);
+        return idx >= 0 && (players.gliding[idx] || players.elyMacerDiving[idx]);
+    }
+
+    private static boolean cartSpot(CrowdState out, int actor, CollisionWorldCache collision,
+                                    double npcX, double npcY, double npcZ,
+                                    double targetX, double targetY, double targetZ) {
+        int tx = floorBlock(targetX), ty = floorBlock(targetY), tz = floorBlock(targetZ);
+        int towardX = npcX < targetX ? -1 : 1, towardZ = npcZ < targetZ ? -1 : 1;
+        double bestDistSq = Double.MAX_VALUE;
+        int bestX = tx, bestY = ty, bestZ = tz;
+        boolean found = false;
+        int[][] offsets = {
+                {towardX, 0}, {0, towardZ}, {-towardX, 0}, {0, -towardZ},
+                {towardX, towardZ}, {towardX, -towardZ}, {-towardX, towardZ}, {-towardX, -towardZ},
+                {0, 0}
+        };
+        for (int[] off : offsets) {
+            int bx = tx + off[0], bz = tz + off[1];
+            for (int dy = 1; dy >= -2; dy--) {
+                int by = ty + dy;
+                double ddx = (bx + 0.5) - npcX, ddy = (by + 0.5) - (npcY + 1.62), ddz = (bz + 0.5) - npcZ;
+                if (ddx * ddx + ddy * ddy + ddz * ddz > 4.1 * 4.1) continue;
+                if (collision != null && (collision.getBlock(bx, by, bz) != CollisionKind.EMPTY
+                        || collision.getBlock(bx, by + 1, bz) != CollisionKind.EMPTY
+                        || !collision.isSolid(bx, by - 1, bz))) continue;
+                double targetDistSq = Math.pow((bx + 0.5) - targetX, 2) + Math.pow((bz + 0.5) - targetZ, 2);
+                if (off[0] == 0 && off[1] == 0 && found) continue;
+                if (targetDistSq < bestDistSq) {
+                    bestDistSq = targetDistSq;
+                    bestX = bx;
+                    bestY = by;
+                    bestZ = bz;
+                    found = true;
+                }
+                break;
+            }
+            if (found && off[0] != 0 && off[1] != 0) continue;
+        }
+        if (!found) return false;
+        out.cartX[actor] = bestX + 0.5;
+        out.cartY[actor] = bestY;
+        out.cartZ[actor] = bestZ + 0.5;
+        return true;
+    }
+
     private static void dropAttacks(CrowdState state, int actor) {
         state.pearlTimer[actor] = state.potTimer[actor] = state.cartTimer[actor] = state.bowTimer[actor] = 0;
         state.crystalTimer[actor] = state.windTimer[actor] = state.diveTimer[actor] = 0;
+        state.stunSlamPending[actor] = state.rocketBoostTicks[actor] = 0;
         if (state.crossbow[actor] == CrowdState.CROSSBOW_LOADING) state.crossbow[actor] = CrowdState.CROSSBOW_EMPTY;
     }
 
@@ -2317,11 +2810,14 @@ public final class HumanMovementKernel {
         for (int attacker = 0; attacker < activeCount; attacker++) {
             if ((next.flags[attacker] & (CrowdState.ACTIVE | CrowdState.ATTACK_INTENT))
                     != (CrowdState.ACTIVE | CrowdState.ATTACK_INTENT)) {
+                next.damageEvents[attacker] &= ~(NpcDamage.EVENT_SMASH | NpcDamage.EVENT_WIND);
                 continue;
             }
+            if (next.combatTargetPlayerId[attacker] >= 0) continue;
             int target = next.combatTargetSlot[attacker];
             if (target < 0 || target >= activeCount || !CombatRules.canAttack(current, attacker, target)
                     || (current.flags[target] & CrowdState.ALL_IN_COBWEB) != 0) {
+                next.damageEvents[attacker] &= ~(NpcDamage.EVENT_SMASH | NpcDamage.EVENT_WIND);
                 continue;
             }
             double tdx = current.x[target] - current.x[attacker];
@@ -2334,14 +2830,18 @@ public final class HumanMovementKernel {
                     current.entityId[attacker] * 31L + ((next.swings[attacker] - 1) & 0xff));
             if (!CombatHitRules.withinReach(current.x[attacker], current.y[attacker] + 1.62, current.z[attacker],
                     current.x[target], current.y[target], current.z[target], attackReach)) {
+                next.damageEvents[attacker] &= ~(NpcDamage.EVENT_SMASH | NpcDamage.EVENT_WIND);
                 continue;
             }
             CollisionWorldCache collision = collisionFor(current, attacker, collisionWorlds);
             if (!Perception.canSee(collision, current.x[attacker], current.y[attacker], current.z[attacker],
                     current.x[target], current.y[target], current.z[target])) {
+                next.damageEvents[attacker] &= ~(NpcDamage.EVENT_SMASH | NpcDamage.EVENT_WIND);
                 continue;
             }
             int weapon = attacker * CrowdState.HOTBAR_SIZE + (next.hotbarSlot[attacker] & 0xff);
+            boolean isMace = next.weaponKindByHotbar[weapon] == ItemKinds.MACE;
+            if (!isMace) next.damageEvents[attacker] &= ~(NpcDamage.EVENT_SMASH | NpcDamage.EVENT_WIND);
             boolean isCrit = CombatGenomeRules.isFallingStrike(next, attacker);
             boolean isCharged = CombatGenomeRules.isChargedSwing(next, attacker);
             boolean isSprinting = (next.flags[attacker] & CrowdState.SPRINTING) != 0;
@@ -2356,6 +2856,20 @@ public final class HumanMovementKernel {
             int outcome = CombatRules.meleeHit(next, target, DamageKind.PLAYER_ATTACK, damage, attacker,
                     current.x[attacker], current.z[attacker], next.yaw[attacker], extra, 0);
             if (NpcDamage.landed(outcome)) {
+                if ((next.damageEvents[attacker] & NpcDamage.EVENT_SMASH) != 0 && isMace) {
+                    next.fallDistance[attacker] = 0.0f;
+                    int wb = next.windBurstByHotbar[weapon] & 0xff;
+                    if (wb > 0) {
+                        next.damageEvents[attacker] |= NpcDamage.EVENT_WIND;
+                        next.windLaunch[attacker] = next.y[attacker] + 1.0;
+                        double pushY = wb == 1 ? 0.85 : wb == 2 ? 1.05 : 1.25;
+                        dev.smp.crowdsim.combat.KnockbackRules.push(next, attacker, 0.0, pushY, 0.0);
+                    } else {
+                        dev.smp.crowdsim.combat.KnockbackRules.push(next, attacker, 0.0, 0.3, 0.0);
+                    }
+                } else {
+                    next.damageEvents[attacker] &= ~(NpcDamage.EVENT_SMASH | NpcDamage.EVENT_WIND);
+                }
                 next.flags[attacker] &= ~CrowdState.SPRINTING;
                 NpcDamage.ignite(next, target, 80 * (next.fireAspectByHotbar[weapon] & 0xff));
                 if (isCrit) next.damageEvents[attacker] |= NpcDamage.EVENT_CRIT;
@@ -2378,8 +2892,11 @@ public final class HumanMovementKernel {
                     }
                 }
             } else if (outcome == NpcDamage.BLOCKED && next.weaponKindByHotbar[weapon] == ItemKinds.AXE) {
+                next.damageEvents[attacker] &= ~(NpcDamage.EVENT_SMASH | NpcDamage.EVENT_WIND);
                 next.shieldDisabledTicks[target] = 100;
                 next.itemUseState[target] = 0;
+            } else {
+                next.damageEvents[attacker] &= ~(NpcDamage.EVENT_SMASH | NpcDamage.EVENT_WIND);
             }
         }
     }

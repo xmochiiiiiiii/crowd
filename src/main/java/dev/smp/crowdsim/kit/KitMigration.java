@@ -9,7 +9,7 @@ import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.YamlConfiguration;
 
 public final class KitMigration {
-    public static final int VERSION = 7, PROFILES = 5;    private static final Set<String> TAKEN_OUT = Set.of("end_crystal", "respawn_anchor", "glowstone", "crossbow");
+    public static final int VERSION = 14, PROFILES = 5;    private static final Set<String> TAKEN_OUT = Set.of("end_crystal", "respawn_anchor", "glowstone", "crossbow");
 
     private static final Map<String, String> WEAKER_TIERS = Map.of(
             "null_soldier", "ht4:20, lt3:30, ht3:30, lt2:15, ht2:4, lt1:1",
@@ -28,6 +28,13 @@ public final class KitMigration {
             if (was < 3) giveWraithsPotions(kits);
             if (was < 7 && !kits.contains("kits.creeper_commander") && bundled.contains("kits.creeper_commander"))
                 kits.set("kits.creeper_commander", bundled.getConfigurationSection("kits.creeper_commander"));
+            if (was < 8) equipWraithFlameBow(kits);
+            if (was < 9) limitWraithSingleTotem(kits);
+            if (was < 10) upgradeWraithMaceAndAxe(kits);
+            if (was < 11) ensureAllFighterAxes(kits);
+            if (was < 12) normalizeNullKits(kits);
+            if (was < 13) stripNullHealingPots(kits);
+            if (was < 14) ensureUhcWaterBuckets(kits);
             giveBuffs(kits);
             return true;
         }
@@ -55,8 +62,223 @@ public final class KitMigration {
             if (!kits.contains("kits." + name) && bundled.contains("kits." + name))
                 kits.set("kits." + name, bundled.getConfigurationSection("kits." + name));
         giveWraithsPotions(kits);
+        equipWraithFlameBow(kits);
+        limitWraithSingleTotem(kits);
+        upgradeWraithMaceAndAxe(kits);
+        ensureAllFighterAxes(kits);
+        normalizeNullKits(kits);
+        stripNullHealingPots(kits);
+        ensureUhcWaterBuckets(kits);
         giveBuffs(kits);
         return true;
+    }
+
+    private static void ensureUhcWaterBuckets(YamlConfiguration kits) {
+        for (String name : new String[] {
+                "null_commander", "creeper_commander", "null_general",
+                "general_ash", "general_vant", "spoke", "wraith"
+        }) {
+            if (!kits.contains("kits." + name)) continue;
+            List<?> hotbar = kits.getList("kits." + name + ".hotbar");
+            if (hotbar == null || hotbar.size() >= 9) continue;
+            boolean hasBucket = false;
+            for (Object item : hotbar) {
+                String mat = item instanceof Map<?, ?> map ? String.valueOf(map.get("material"))
+                        : item instanceof ConfigurationSection s ? s.getString("material", "") : String.valueOf(item);
+                if ("water_bucket".equals(mat)) {
+                    hasBucket = true;
+                    break;
+                }
+            }
+            if (!hasBucket) {
+                List<Object> updated = new ArrayList<>(hotbar);
+                updated.add("water_bucket");
+                kits.set("kits." + name + ".hotbar", updated);
+            }
+        }
+    }
+
+    private static void stripNullHealingPots(YamlConfiguration kits) {
+        for (String name : new String[] {
+                "null_soldier", "null_shield", "null_commander", "creeper_commander",
+                "null_general", "general_ash", "general_vant", "null_mace", "null_spear", "wraith"
+        }) {
+            if (!kits.contains("kits." + name)) continue;
+            for (String list : new String[] {"hotbar", "inventory"}) {
+                List<?> items = kits.getList("kits." + name + "." + list);
+                if (items == null) continue;
+                List<Object> cleaned = new ArrayList<>(items.size());
+                for (Object item : items) {
+                    if (isHealingPotion(item)) continue;
+                    cleaned.add(item);
+                }
+                kits.set("kits." + name + "." + list, cleaned);
+            }
+        }
+    }
+
+    private static boolean isHealingPotion(Object item) {
+        String potion = item instanceof Map<?, ?> map ? String.valueOf(map.get("potion"))
+                : item instanceof ConfigurationSection s ? s.getString("potion", "") : "";
+        return potion.contains("healing");
+    }
+
+    private static void normalizeNullKits(YamlConfiguration kits) {
+        for (String name : new String[] {"null_soldier", "null_shield", "null_commander", "null_general", "null_mace", "null_spear"}) {
+            if (!kits.contains("kits." + name)) continue;
+            for (String list : new String[] {"hotbar", "inventory"}) {
+                List<?> items = kits.getList("kits." + name + "." + list);
+                if (items == null) continue;
+                List<Object> cleaned = new ArrayList<>(items.size());
+                for (Object item : items) {
+                    String mat = item instanceof Map<?, ?> map ? String.valueOf(map.get("material"))
+                            : item instanceof ConfigurationSection s ? s.getString("material", "") : String.valueOf(item);
+                    if ("bow".equals(mat) || "arrow".equals(mat) || "spectral_arrow".equals(mat) || "tipped_arrow".equals(mat))
+                        continue;
+                    if ("totem_of_undying".equals(mat) && !"null_general".equals(name))
+                        continue;
+                    cleaned.add(item);
+                }
+                kits.set("kits." + name + "." + list, cleaned);
+            }
+        }
+    }
+
+    private static void ensureAllFighterAxes(YamlConfiguration kits) {
+        ConfigurationSection all = kits.getConfigurationSection("kits");
+        if (all == null) return;
+        for (String kit : all.getKeys(false)) {
+            if (!fights(kits, kit)) continue;
+            List<?> hotbar = kits.getList("kits." + kit + ".hotbar");
+            if (hotbar == null || hotbar.size() >= 9) continue;
+            boolean hasAxe = false;
+            for (Object item : hotbar) {
+                String mat = item instanceof Map<?, ?> map ? String.valueOf(map.get("material"))
+                        : item instanceof ConfigurationSection s ? s.getString("material", "") : String.valueOf(item);
+                if (mat.endsWith("_axe")) {
+                    hasAxe = true;
+                    break;
+                }
+            }
+            if (!hasAxe) {
+                List<Object> updated = new ArrayList<>(hotbar);
+                updated.add(new java.util.LinkedHashMap<>(Map.of(
+                        "material", "netherite_axe",
+                        "enchants", new java.util.LinkedHashMap<>(Map.of("sharpness", 5)))));
+                kits.set("kits." + kit + ".hotbar", updated);
+            }
+        }
+    }
+
+    private static void upgradeWraithMaceAndAxe(YamlConfiguration kits) {
+        List<?> hotbar = kits.getList("kits.wraith.hotbar");
+        if (hotbar == null) return;
+        List<Object> updated = new ArrayList<>(hotbar);
+        boolean hasAxe = false;
+        for (int i = 0; i < updated.size(); i++) {
+            Object item = updated.get(i);
+            String mat = item instanceof Map<?, ?> map ? String.valueOf(map.get("material"))
+                    : item instanceof ConfigurationSection s ? s.getString("material", "") : String.valueOf(item);
+            if ("mace".equals(mat)) {
+                Map<String, Object> enchants = new java.util.LinkedHashMap<>();
+                if (item instanceof Map<?, ?> m && m.get("enchants") instanceof Map<?, ?> em) {
+                    for (var e : em.entrySet()) enchants.put(String.valueOf(e.getKey()), e.getValue());
+                } else if (item instanceof ConfigurationSection s && s.isConfigurationSection("enchants")) {
+                    var sec = s.getConfigurationSection("enchants");
+                    for (String k : sec.getKeys(false)) enchants.put(k, sec.get(k));
+                }
+                enchants.put("density", 5);
+                enchants.put("wind_burst", 3);
+                Map<String, Object> maceMap = new java.util.LinkedHashMap<>();
+                maceMap.put("material", "mace");
+                maceMap.put("enchants", enchants);
+                updated.set(i, maceMap);
+            } else if (mat.endsWith("_axe")) {
+                hasAxe = true;
+            }
+        }
+        if (!hasAxe && updated.size() < 9) {
+            updated.add(new java.util.LinkedHashMap<>(Map.of(
+                    "material", "netherite_axe",
+                    "enchants", new java.util.LinkedHashMap<>(Map.of("sharpness", 5)))));
+        }
+        kits.set("kits.wraith.hotbar", updated);
+    }
+
+    private static void limitWraithSingleTotem(YamlConfiguration kits) {
+        kits.set("kits.wraith.offhand", "totem_of_undying");
+        for (String list : new String[] {"hotbar", "inventory"}) {
+            List<?> items = kits.getList("kits.wraith." + list);
+            if (items == null) continue;
+            List<Object> cleaned = new ArrayList<>(items.size());
+            for (Object item : items) {
+                String mat = item instanceof Map<?, ?> map ? String.valueOf(map.get("material"))
+                        : item instanceof ConfigurationSection s ? s.getString("material", "") : String.valueOf(item);
+                if (!"totem_of_undying".equals(mat)) cleaned.add(item);
+            }
+            kits.set("kits.wraith." + list, cleaned);
+        }
+    }
+
+    private static void equipWraithFlameBow(YamlConfiguration kits) {
+        List<?> hotbar = kits.getList("kits.wraith.hotbar");
+        if (hotbar == null) return;
+        List<Object> updatedHotbar = new ArrayList<>(hotbar);
+        boolean hasBow = false;
+        boolean hasRocket = false;
+        int flintSlot = -1;
+        for (int i = 0; i < updatedHotbar.size(); i++) {
+            Object item = updatedHotbar.get(i);
+            String mat = item instanceof Map<?, ?> map ? String.valueOf(map.get("material"))
+                    : item instanceof ConfigurationSection s ? s.getString("material", "") : String.valueOf(item);
+            if ("bow".equals(mat)) {
+                hasBow = true;
+                Map<String, Object> bowMap = new java.util.LinkedHashMap<>();
+                bowMap.put("material", "bow");
+                Map<String, Object> enchants = new java.util.LinkedHashMap<>();
+                if (item instanceof Map<?, ?> m && m.get("enchants") instanceof Map<?, ?> em) {
+                    for (var e : em.entrySet()) enchants.put(String.valueOf(e.getKey()), e.getValue());
+                } else if (item instanceof ConfigurationSection s && s.isConfigurationSection("enchants")) {
+                    var sec = s.getConfigurationSection("enchants");
+                    for (String k : sec.getKeys(false)) enchants.put(k, sec.get(k));
+                }
+                enchants.putIfAbsent("flame", 1);
+                bowMap.put("enchants", enchants);
+                updatedHotbar.set(i, bowMap);
+            } else if ("flint_and_steel".equals(mat)) {
+                flintSlot = i;
+            } else if ("firework_rocket".equals(mat)) {
+                hasRocket = true;
+            }
+        }
+        Map<String, Object> flameBow = new java.util.LinkedHashMap<>(Map.of(
+                "material", "bow",
+                "enchants", new java.util.LinkedHashMap<>(Map.of("flame", 1))));
+        if (!hasBow) {
+            if (flintSlot >= 0) updatedHotbar.set(flintSlot, flameBow);
+            else if (updatedHotbar.size() < 9) updatedHotbar.add(flameBow);
+        }
+        if (!hasRocket && updatedHotbar.size() < 9) {
+            updatedHotbar.add(new java.util.LinkedHashMap<>(Map.of("material", "firework_rocket", "amount", 64)));
+        }
+        kits.set("kits.wraith.hotbar", updatedHotbar);
+        List<?> pack = kits.getList("kits.wraith.inventory");
+        if (pack != null) {
+            List<Object> updatedPack = new ArrayList<>(pack);
+            boolean hasArrow = false;
+            for (Object item : updatedPack) {
+                String mat = item instanceof Map<?, ?> map ? String.valueOf(map.get("material"))
+                        : item instanceof ConfigurationSection s ? s.getString("material", "") : String.valueOf(item);
+                if ("arrow".equals(mat) || "spectral_arrow".equals(mat) || "tipped_arrow".equals(mat)) {
+                    hasArrow = true;
+                    break;
+                }
+            }
+            if (!hasArrow && updatedPack.size() < 27) {
+                updatedPack.add(new java.util.LinkedHashMap<>(Map.of("material", "arrow", "amount", 64)));
+                kits.set("kits.wraith.inventory", updatedPack);
+            }
+        }
     }
 
     private static final List<String> BUFFED = List.of("netherite_pvper", "team_b", "null_soldier", "null_commander",
