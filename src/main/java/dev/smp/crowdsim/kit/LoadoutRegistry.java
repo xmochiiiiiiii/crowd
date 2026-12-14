@@ -166,22 +166,24 @@ public final class LoadoutRegistry {
         short[] cooldown = new short[HOTBAR_SIZE];
         byte[] fireAspect = new byte[HOTBAR_SIZE];
         byte[] knockback = new byte[HOTBAR_SIZE];
+        byte[] sweepingEdge = new byte[HOTBAR_SIZE];
         for (int i = 0; i < HOTBAR_SIZE; i++) {
             ItemAttributeModifiers attributes = hotbar[i].getOrDefault(DataComponents.ATTRIBUTE_MODIFIERS, ItemAttributeModifiers.EMPTY);
             double attackDamage = attributes.compute(Attributes.ATTACK_DAMAGE, 1.0, EquipmentSlot.MAINHAND);
             double attackSpeed = attributes.compute(Attributes.ATTACK_SPEED, 4.0, EquipmentSlot.MAINHAND);
-            ItemDefinition item = definition.hotbar[i];
             int sharpness = enchantLevel(hotbar[i], "sharpness");
             damage[i] = WeaponStats.damage(attackDamage, sharpness);
             critBonus[i] = (float) attackDamage * 0.5f;
             cooldown[i] = (short) WeaponStats.cooldownTicks(attackSpeed);
             fireAspect[i] = (byte) Math.min(255, enchantLevel(hotbar[i], "fire_aspect"));
             knockback[i] = (byte) Math.min(255, enchantLevel(hotbar[i], "knockback"));
+            sweepingEdge[i] = (byte) Math.min(255, enchantLevel(hotbar[i], "sweeping_edge"));
         }
         Kit kit = new Kit(definition.name, armor, hotbar, definition.skinTexture, definition.skinSignature,
                 definition.weight, armorPoints, toughness, Math.min(20.0f, protection),
                 Math.min(1.0f, knockbackResistance), damage, cooldown, fireAspect, knockback);
         kit.critBonus = critBonus;
+        kit.sweepingEdgeLevel = sweepingEdge;
         kit.fireEpf = fireEpf;
         kit.blastEpf = blastEpf;
         kit.projectileEpf = projectileEpf;
@@ -195,7 +197,23 @@ public final class LoadoutRegistry {
         for (int i = 0; i < pack.length; i++) pack[i] = bakeItem(definition.pack[i], false);
         kit.pack = pack;
         kit.supplies = Supplies.of(new ItemStack[] {armor[4]}, hotbar, pack);
+        kit.initMaxDigTools();
         return kit;
+    }
+
+    private static ItemStack maxedTool(Material material, boolean sharp) {
+        org.bukkit.inventory.ItemStack item = new org.bukkit.inventory.ItemStack(material, 1);
+        ItemMeta meta = item.getItemMeta();
+        Enchantment eff = Registry.ENCHANTMENT.get(namespacedKey("efficiency"));
+        Enchantment unb = Registry.ENCHANTMENT.get(namespacedKey("unbreaking"));
+        if (eff != null) meta.addEnchant(eff, 5, true);
+        if (unb != null) meta.addEnchant(unb, 3, true);
+        if (sharp) {
+            Enchantment sh = Registry.ENCHANTMENT.get(namespacedKey("sharpness"));
+            if (sh != null) meta.addEnchant(sh, 5, true);
+        }
+        item.setItemMeta(meta);
+        return CraftItemStack.asNMSCopy(item);
     }
 
     private static int enchantLevel(ItemDefinition item, String enchantment) {
@@ -415,6 +433,7 @@ public final class LoadoutRegistry {
         private boolean freezeImmune, shield;
         private Supplies supplies = new Supplies();
         private ItemStack[] pack;
+        private ItemStack[] digTools = new ItemStack[0];
         private final String name;
         private final ItemStack[] armor, hotbar;
         private final String skinTexture, skinSignature;
@@ -422,6 +441,7 @@ public final class LoadoutRegistry {
         private final float armorPoints, armorToughness, protectionEpf, knockbackResistance;
         private final float[] attackDamage;
         private float[] critBonus;
+        private byte[] sweepingEdgeLevel = new byte[HOTBAR_SIZE];
         private final short[] attackCooldownTicks;
         private final byte[] fireAspectLevel, knockbackLevel;
         private final byte[] hotbarItemKinds;
@@ -444,6 +464,7 @@ public final class LoadoutRegistry {
         public String skinSignature() { return skinSignature; }
         public int hotbarSize() { return hotbar.length; }
         public ItemStack hotbarItem(int slot) { return hotbar[slot]; }
+        public int packSize() { return pack == null ? 0 : pack.length; }
 
         public ItemStack packItem(int slot) { return pack[slot]; }
         public byte hotbarItemKind(int slot) { return hotbarItemKinds[slot]; }
@@ -468,5 +489,15 @@ public final class LoadoutRegistry {
         public int attackCooldownTicks(int hotbarSlot) { return attackCooldownTicks[hotbarSlot]; }
         public int fireAspectLevel(int hotbarSlot) { return fireAspectLevel[hotbarSlot] & 0xff; }
         public int knockbackLevel(int hotbarSlot) { return knockbackLevel[hotbarSlot] & 0xff; }
+        public int sweepingEdgeLevel(int hotbarSlot) { return sweepingEdgeLevel[hotbarSlot] & 0xff; }
+        public ItemStack[] digTools() { return digTools; }
+
+        void initMaxDigTools() {
+            this.digTools = new ItemStack[] {
+                    maxedTool(Material.NETHERITE_PICKAXE, false),
+                    maxedTool(Material.NETHERITE_SHOVEL, false),
+                    maxedTool(Material.NETHERITE_AXE, true)
+            };
+        }
     }
 }

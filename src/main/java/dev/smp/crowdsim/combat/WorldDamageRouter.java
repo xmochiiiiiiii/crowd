@@ -260,7 +260,8 @@ public final class WorldDamageRouter implements Listener {
             projectile.discard();
         } else if (projectile instanceof AbstractWindCharge) {
             strike(projectile, state, hit, DamageKind.WIND_CHARGE, 1.0f);
-            impact(level, projectile, point, index);
+            Vec3 windPoint = new Vec3(point.x, Math.min(point.y, state.y[hit] + 0.65) - 0.25, point.z);
+            impact(level, projectile, windPoint, index);
         } else if (projectile instanceof net.minecraft.world.entity.projectile.hurtingprojectile.WitherSkull) {
             boolean owned = projectile.getOwner() instanceof net.minecraft.world.entity.LivingEntity;
             int difficulty = level.getDifficulty().getId();
@@ -512,6 +513,49 @@ public final class WorldDamageRouter implements Listener {
             state.resistanceTicks[slot] = Math.max(state.resistanceTicks[slot], duration);
         } else if (type.equals(PotionEffectType.FIRE_RESISTANCE)) {
             state.fireResistTicks[slot] = Math.max(state.fireResistTicks[slot], duration);
+        } else if (type.equals(PotionEffectType.SPEED)) {
+            if (duration >= state.speedTicks[slot] || amplifier > state.speedAmplifier[slot]) {
+                state.speedAmplifier[slot] = (byte) amplifier;
+            }
+            state.speedTicks[slot] = Math.max(state.speedTicks[slot], duration);
+        } else if (type.equals(PotionEffectType.SLOWNESS)) {
+            if (duration >= state.slownessTicks[slot] || amplifier > state.slownessAmplifier[slot]) {
+                state.slownessAmplifier[slot] = (byte) amplifier;
+            }
+            state.slownessTicks[slot] = Math.max(state.slownessTicks[slot], duration);
+        } else if (type.equals(PotionEffectType.STRENGTH)) {
+            if (duration >= state.strengthTicks[slot] || amplifier > state.strengthAmplifier[slot]) {
+                state.strengthAmplifier[slot] = (byte) amplifier;
+            }
+            state.strengthTicks[slot] = Math.max(state.strengthTicks[slot], duration);
+        } else if (type.equals(PotionEffectType.WEAKNESS)) {
+            if (duration >= state.weaknessTicks[slot] || amplifier > state.weaknessAmplifier[slot]) {
+                state.weaknessAmplifier[slot] = (byte) amplifier;
+            }
+            state.weaknessTicks[slot] = Math.max(state.weaknessTicks[slot], duration);
+        } else if (type.equals(PotionEffectType.JUMP_BOOST)) {
+            if (duration >= state.jumpBoostTicks[slot] || amplifier > state.jumpBoostAmplifier[slot]) {
+                state.jumpBoostAmplifier[slot] = (byte) amplifier;
+            }
+            state.jumpBoostTicks[slot] = Math.max(state.jumpBoostTicks[slot], duration);
+        } else if (type.equals(PotionEffectType.HASTE)) {
+            if (duration >= state.hasteTicks[slot] || amplifier > state.hasteAmplifier[slot]) {
+                state.hasteAmplifier[slot] = (byte) amplifier;
+            }
+            state.hasteTicks[slot] = Math.max(state.hasteTicks[slot], duration);
+        } else if (type.equals(PotionEffectType.MINING_FATIGUE)) {
+            if (duration >= state.miningFatigueTicks[slot] || amplifier > state.miningFatigueAmplifier[slot]) {
+                state.miningFatigueAmplifier[slot] = (byte) amplifier;
+            }
+            state.miningFatigueTicks[slot] = Math.max(state.miningFatigueTicks[slot], duration);
+        } else if (type.equals(PotionEffectType.SLOW_FALLING)) {
+            state.slowFallingTicks[slot] = Math.max(state.slowFallingTicks[slot], duration);
+        } else if (type.equals(PotionEffectType.BLINDNESS)) {
+            state.blindnessTicks[slot] = Math.max(state.blindnessTicks[slot], duration);
+        } else if (type.equals(PotionEffectType.ABSORPTION)) {
+            float absorb = 4.0f * (amplifier + 1);
+            if (absorb > state.absorption[slot]) state.absorption[slot] = absorb;
+            state.absorptionTicks[slot] = Math.max(state.absorptionTicks[slot], duration);
         }
     }
 
@@ -537,7 +581,7 @@ public final class WorldDamageRouter implements Listener {
             }
         if (source instanceof org.bukkit.entity.AbstractWindCharge) {
             boolean breeze = source instanceof org.bukkit.entity.BreezeWindCharge;
-            blast(source, location.getWorld(), center, breeze ? 3.0f : 1.2f, false, breeze ? 1.0 : 1.22);
+            blast(source, location.getWorld(), center, breeze ? 3.0f : 1.5f, false, breeze ? 1.15 : 1.35);
         } else if (prime != null) {
 
             if (source instanceof org.bukkit.entity.TNTPrimed) center = center.add(0.0, 0.98 * 0.0625, 0.0);
@@ -612,6 +656,83 @@ public final class WorldDamageRouter implements Listener {
         return type == Material.TNT || type == Material.RESPAWN_ANCHOR || org.bukkit.Tag.BEDS.isTagged(type);
     }
 
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onEntityPlacementGuard(org.bukkit.event.entity.EntityPlaceEvent event) {
+        if (runtime.actorSlots() == 0) return;
+        org.bukkit.entity.Entity entity = event.getEntity();
+        int worldIndex = runtime.worldIndex(((CraftWorld) entity.getWorld()).getHandle());
+        if (entity instanceof EnderCrystal) {
+            int bx = (int) Math.floor(entity.getX());
+            int by = (int) Math.floor(entity.getY());
+            int bz = (int) Math.floor(entity.getZ());
+            if (overlapsActiveNpc(worldIndex, bx, by, bz, bx + 1.0, by + 1.0, bz + 1.0)) {
+                event.setCancelled(true);
+            }
+            return;
+        }
+        if (!(entity instanceof org.bukkit.entity.ArmorStand || entity instanceof org.bukkit.entity.Boat)) return;
+        org.bukkit.util.BoundingBox box = entity.getBoundingBox();
+        if (overlapsActiveNpc(worldIndex, box.getMinX(), box.getMinY(), box.getMinZ(),
+                box.getMaxX(), box.getMaxY(), box.getMaxZ())) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onBlockPlacementGuard(org.bukkit.event.block.BlockPlaceEvent event) {
+        if (runtime.actorSlots() == 0) return;
+        org.bukkit.block.Block placed = event.getBlockPlaced();
+        int worldIndex = runtime.worldIndex(((CraftWorld) placed.getWorld()).getHandle());
+        if (overlapsBlockShape(worldIndex, placed)) {
+            event.setCancelled(true);
+            return;
+        }
+        if (event instanceof org.bukkit.event.block.BlockMultiPlaceEvent multi) {
+            for (org.bukkit.block.BlockState replaced : multi.getReplacedBlockStates()) {
+                org.bukkit.block.Block other = replaced.getBlock();
+                if (other.getX() == placed.getX() && other.getY() == placed.getY()
+                        && other.getZ() == placed.getZ()) continue;
+                if (overlapsBlockShape(worldIndex, other)) {
+                    event.setCancelled(true);
+                    return;
+                }
+            }
+        }
+    }
+
+    private boolean overlapsBlockShape(int worldIndex, org.bukkit.block.Block block) {
+        java.util.Collection<org.bukkit.util.BoundingBox> boxes = block.getCollisionShape().getBoundingBoxes();
+        if (boxes.isEmpty()) return false;
+        int bx = block.getX(), by = block.getY(), bz = block.getZ();
+        for (org.bukkit.util.BoundingBox box : boxes) {
+            if (overlapsActiveNpc(worldIndex, bx + box.getMinX(), by + box.getMinY(), bz + box.getMinZ(),
+                    bx + box.getMaxX(), by + box.getMaxY(), bz + box.getMaxZ())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean overlapsActiveNpc(int worldIndex, double minX, double minY, double minZ,
+                                      double maxX, double maxY, double maxZ) {
+        if (worldIndex < 0) return false;
+        CrowdState state = runtime.state();
+        ActorSpatialGrid grid = runtime.grid();
+        for (int cellX = ActorSpatialGrid.cell(minX - 0.5); cellX <= ActorSpatialGrid.cell(maxX + 0.5); cellX++) {
+            for (int cellZ = ActorSpatialGrid.cell(minZ - 0.5); cellZ <= ActorSpatialGrid.cell(maxZ + 0.5); cellZ++) {
+                for (int slot = grid.firstInCell(worldIndex, cellX, cellZ); slot >= 0; slot = grid.nextInCell(slot)) {
+                    if ((state.flags[slot] & (CrowdState.ACTIVE | CrowdState.DEAD)) != CrowdState.ACTIVE) continue;
+                    if (state.x[slot] + 0.3 > minX && state.x[slot] - 0.3 < maxX
+                            && state.y[slot] + 1.8 > minY && state.y[slot] < maxY
+                            && state.z[slot] + 0.3 > minZ && state.z[slot] - 0.3 < maxZ) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onEntityPlaced(org.bukkit.event.entity.EntityPlaceEvent event) {
         if (event.getPlayer() != null) placedEntities.put(event.getEntity(), event.getPlayer().getUniqueId());
@@ -684,14 +805,16 @@ public final class WorldDamageRouter implements Listener {
                         if (outcome > NpcDamage.BLOCKED) runtime.attribute(slot, killer, null);
                     }
 
-                    double power = ExplosionRules.knockback(radius, distance, seen,
-                            state.explosionKnockbackResistance[slot]) * knockbackMultiplier;
-                    double eyeY = dy + 1.62;
+                    boolean wind = source instanceof org.bukkit.entity.AbstractWindCharge;
+                    double resistance = wind ? 0.0 : state.explosionKnockbackResistance[slot];
+                    double blastScale = wind ? knockbackMultiplier : knockbackMultiplier * 1.35;
+                    double power = ExplosionRules.knockback(radius, distance, seen, resistance) * blastScale;
+                    double eyeY = wind ? Math.max(dy + 1.62, 0.85) : Math.max(dy + 1.62, 0.70);
                     double length = Math.sqrt(dx * dx + eyeY * eyeY + dz * dz);
                     if (power > 0.0 && length > 1.0e-6) {
-                        if (source instanceof org.bukkit.entity.AbstractWindCharge)
-                            state.windLaunch[slot] = state.y[slot] + 1.0;
-                        KnockbackRules.push(state, slot, dx / length * power, eyeY / length * power, dz / length * power);
+                        if (wind) state.windLaunch[slot] = state.y[slot] + 1.0;
+                        double pushY = Math.max(eyeY / length * power, Math.min(0.45, power * 0.42));
+                        KnockbackRules.push(state, slot, dx / length * power, pushY, dz / length * power);
                     }
                     runtime.flush(slot);
                 }
@@ -718,7 +841,7 @@ public final class WorldDamageRouter implements Listener {
         for (double fx = 0.0; fx <= 1.0; fx += stepX) {
             for (double fy = 0.0; fy <= 1.0; fy += stepY) {
                 for (double fz = 0.0; fz <= 1.0; fz += stepZ) {
-                    Vec3 point = new Vec3(x - 0.3 + fx * 0.6 + offsetX, y + fy * 1.8, z - 0.3 + fz * 0.6 + offsetZ);
+                    Vec3 point = new Vec3(x - 0.3 + fx * 0.6 + offsetX, y + 0.05 + fy * 1.75, z - 0.3 + fz * 0.6 + offsetZ);
                     if (!blocked(level, point, center)) seen++;
                     total++;
                 }

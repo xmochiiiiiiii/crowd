@@ -133,9 +133,14 @@ public final class NmsPacketFactory {
                 SynchedEntityData.DataValue.create(HEALTH, 0.0f)));
     }
 
-    public Packet<?> burning(int entityId, boolean onFire) {
+    public Packet<?> sharedFlags(int entityId, boolean onFire, boolean crouching, boolean sprinting) {
+        byte flags = (byte) ((onFire ? 0x01 : 0) | (crouching ? 0x02 : 0) | (sprinting ? 0x08 : 0));
         return new ClientboundSetEntityDataPacket(entityId, List.of(
-                SynchedEntityData.DataValue.create(SHARED_FLAGS, (byte) (onFire ? 1 : 0))));
+                SynchedEntityData.DataValue.create(SHARED_FLAGS, flags)));
+    }
+
+    public Packet<?> burning(int entityId, boolean onFire) {
+        return sharedFlags(entityId, onFire, false, false);
     }
 
     public Packet<?> offhand(int entityId, net.minecraft.world.item.ItemStack stack) {
@@ -186,12 +191,6 @@ public final class NmsPacketFactory {
     public Packet<?> tntCart(int id, double x, double y, double z) {
         return new ClientboundAddEntityPacket(id, java.util.UUID.randomUUID(), x, y, z, 0.0f, 0.0f,
                 EntityTypes.TNT_MINECART, 0, net.minecraft.world.phys.Vec3.ZERO, 0.0);
-    }
-
-    public Packet<?> teleport(int id, double x, double y, double z) {
-        return new net.minecraft.network.protocol.game.ClientboundTeleportEntityPacket(id,
-                new net.minecraft.world.entity.PositionMoveRotation(new net.minecraft.world.phys.Vec3(x, y, z),
-                        net.minecraft.world.phys.Vec3.ZERO, 0.0f, 0.0f), java.util.Set.of(), false);
     }
 
     public Packet<?> creeper(int id, double x, double y, double z) {
